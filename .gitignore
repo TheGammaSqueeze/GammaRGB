@@ -1,0 +1,19 @@
+# Build output
+build/
+*.o
+*.obj
+*.a
+*.so
+gammargb
+gammargbairx
+
+# Editor / IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
