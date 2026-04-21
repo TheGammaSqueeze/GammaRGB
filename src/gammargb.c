@@ -47,8 +47,11 @@
  *               * If persist.gammaos.rgb.scale_with_brightness == "1":
  *                     led_level = int(debug.tracing.screen_brightness * 100)
  *                 else:
- *                     led_level from persist.gammaos.rgb.led_level (0–100),
- *                     default 100 if invalid, clamped to [1,100].
+ *                     led_level derived from persist.gammaos.rgb.led_brightness
+ *                     (0–255) mapped to 0–100, default 255 (→100) if missing.
+ *                     This matches GammaRgbSampler.applyStaticLedBrightness so
+ *                     the same slider in JoystickLedPicker controls brightness
+ *                     across Screen RGB, static, and effect modes.
  *           - led_speed from persist.gammaos.rgb.effect_speed (0–255),
  *             default 20 if invalid.
  *
@@ -93,13 +96,16 @@
 
 /* ---------- CLI/props ---------- */
 static const char *g_prop             = "persist.gammaos.primary.rgb_hex";
+static const char *g_prop_custom      = "persist.gammaos.primary.rgb_hex_custom";
 static const char *g_prop_follow      = "persist.gammaos.primary.rgb_hex_follow";
 static const char *g_effect_prop      = "persist.gammaos.rgb.effect";
 static const char *g_split_prop       = "persist.gammaos.rgb.color_split";
 static const char *g_left_hex_prop    = "persist.gammaos.rgb.left_hex";
 static const char *g_right_hex_prop   = "persist.gammaos.rgb.right_hex";
+static const char *g_left_hex_custom  = "persist.gammaos.rgb.left_hex_custom";
+static const char *g_right_hex_custom = "persist.gammaos.rgb.right_hex_custom";
 static const char *g_screen_prop      = "sys.screen.state";               /* "on"/"off" */
-static const char *g_led_level_prop   = "persist.gammaos.rgb.led_level";  /* 0–100 */
+static const char *g_led_bri_prop     = "persist.gammaos.rgb.led_brightness"; /* 0–255 */
 static const char *g_scale_prop       = "persist.gammaos.rgb.scale_with_brightness";
 static const char *g_speed_prop       = "persist.gammaos.rgb.effect_speed"; /* 0–255 */
 static const char *g_bright_prop      = "debug.tracing.screen_brightness";  /* 0.0–1.0 */
@@ -257,10 +263,92 @@ static int read_prop_hex_rgb(const char* prop, int* r, int* g, int* b, const cha
     return 1;
 }
 
-/* Effect 1–5 brightness */
+/* Read persist.gammaos.rgb.led_brightness (0–255). Default 255 if missing. */
+static int get_led_brightness_prop(void) {
+    char val[PROP_VALUE_MAX] = {0};
+    if (__system_property_get(g_led_bri_prop, val) > 0) {
+        char *end = NULL;
+        long v = strtol(val, &end, 10);
+        if (end != val && *end == '\0') {
+            if (v < 0)   v = 0;
+            if (v > 255) v = 255;
+            return (int)v;
+        }
+    }
+    return 255;
+}
+
+/* Read persist.gammaos.rgb.min_led_brightness (0–255). Default 14 if missing.
+ * Mirrors the floor GammaRgbSampler uses so a very low slider value never
+ * fully kills a non-black colour — the LED stays dim but visible.
+ */
+static int get_min_led_brightness_prop(void) {
+    char val[PROP_VALUE_MAX] = {0};
+    if (__system_property_get("persist.gammaos.rgb.min_led_brightness", val) > 0) {
+        char *end = NULL;
+        long v = strtol(val, &end, 10);
+        if (end != val && *end == '\0') {
+            if (v < 0)   v = 0;
+            if (v > 255) v = 255;
+            return (int)v;
+        }
+    }
+    return 14;
+}
+
+/* Apply static brightness scaling to R,G,B (0..255) in-place. Used for
+ * effect=none where the singleadc-joypad driver in mode=1 renders
+ * custum_rgb_r/g/b directly and does NOT honour led_level, so we must scale
+ * the RGB payload ourselves.
+ *
+ * Scale source:
+ *   persist.gammaos.rgb.scale_with_brightness == "1" → debug.tracing.screen_brightness (0..1)
+ *   else                                             → persist.gammaos.rgb.led_brightness / 255
+ *
+ * Floor: if the *input* colour is not #000000, the effective scale is clamped
+ *        to min_led_brightness/255 so low slider values dim but do not
+ *        extinguish. A true #000000 request passes through untouched.
+ */
+static void apply_static_rgb_brightness(int *r, int *g, int *b) {
+    if (!r || !g || !b) return;
+    const bool input_is_black = (*r == 0 && *g == 0 && *b == 0);
+
+    float f = 1.0f;
+    char scale[PROP_VALUE_MAX] = {0};
+    int have_scale = __system_property_get(g_scale_prop, scale);
+    if (have_scale > 0 && scale[0] == '1') {
+        char bval[PROP_VALUE_MAX] = {0};
+        if (__system_property_get(g_bright_prop, bval) > 0) {
+            char *end = NULL;
+            float v = strtof(bval, &end);
+            if (end != bval) f = v;
+        }
+    } else {
+        f = (float)get_led_brightness_prop() / 255.0f;
+    }
+    if (f < 0.0f) f = 0.0f;
+    if (f > 1.0f) f = 1.0f;
+
+    if (!input_is_black) {
+        float min_f = (float)get_min_led_brightness_prop() / 255.0f;
+        if (min_f > 1.0f) min_f = 1.0f;
+        if (f < min_f) f = min_f;
+    }
+
+    int nr = (int)((*r) * f + 0.5f);
+    int ng = (int)((*g) * f + 0.5f);
+    int nb = (int)((*b) * f + 0.5f);
+    if (nr < 0) nr = 0; if (nr > 255) nr = 255;
+    if (ng < 0) ng = 0; if (ng > 255) ng = 255;
+    if (nb < 0) nb = 0; if (nb > 255) nb = 255;
+    *r = nr; *g = ng; *b = nb;
+}
+
+/* Effect 1–5 brightness (hardware led_level, 0..100). */
 static int get_effect_led_level(void) {
     char scale[PROP_VALUE_MAX] = {0};
     if (__system_property_get(g_scale_prop, scale) > 0 && scale[0] == '1') {
+        /* Follow Screen Brightness ON: drive led_level from screen brightness. */
         char bval[PROP_VALUE_MAX] = {0};
         if (__system_property_get(g_bright_prop, bval) > 0) {
             char *end = NULL;
@@ -269,24 +357,22 @@ static int get_effect_led_level(void) {
                 if (f < 0.0f) f = 0.0f;
                 if (f > 1.0f) f = 1.0f;
                 int lvl = (int)(f * 100.0f);
-                if (lvl < 1)  lvl = 1;
+                if (lvl < 1)   lvl = 1;
                 if (lvl > 100) lvl = 100;
                 return lvl;
             }
         }
         return 100;
     } else {
-        char lv[PROP_VALUE_MAX] = {0};
-        if (__system_property_get(g_led_level_prop, lv) > 0) {
-            char *end = NULL;
-            long v = strtol(lv, &end, 10);
-            if (end != lv && *end == '\0') {
-                if (v < 1)  v = 1;
-                if (v > 100) v = 100;
-                return (int)v;
-            }
-        }
-        return 100;
+        /* Follow Screen Brightness OFF: use the manual led_brightness slider
+         * (persist.gammaos.rgb.led_brightness, 0–255). Map to led_level 0..100.
+         * Kernel led_level multiplies input by 2.55 internally, so 100 = full.
+         */
+        int bri = get_led_brightness_prop();
+        int lvl = (bri * 100 + 127) / 255;
+        if (lvl < 0)   lvl = 0;
+        if (lvl > 100) lvl = 100;
+        return lvl;
     }
 }
 
@@ -459,7 +545,7 @@ static void apply_hw_effect_config(int mode,
     if (follow_g < 0) follow_g = 0; if (follow_g > 255) follow_g = 255;
     if (follow_b < 0) follow_b = 0; if (follow_b > 255) follow_b = 255;
 
-    if (level < 1) level = 1;
+    if (level < 0) level = 0;
     if (level > 100) level = 100;
     if (speed < 0) speed = 0;
     if (speed > 255) speed = 255;
@@ -725,8 +811,24 @@ int main(int argc, char **argv) {
 
             if (effect_is_none && split) {
                 int Lr=128,Lg=128,Lb=128, Rr=128,Rg=128,Rb=128;
-                (void)read_prop_hex_rgb(g_left_hex_prop,  &Lr,&Lg,&Lb,  "#808080");
-                (void)read_prop_hex_rgb(g_right_hex_prop, &Rr,&Rg,&Rb, "#808080");
+                char scl[PROP_VALUE_MAX] = {0};
+                bool follow_brightness =
+                    (__system_property_get(g_scale_prop, scl) > 0 && scl[0] == '1');
+
+                if (follow_brightness) {
+                    /* Sampler pre-scales left/right_hex per screen brightness. */
+                    (void)read_prop_hex_rgb(g_left_hex_prop,  &Lr,&Lg,&Lb, "#808080");
+                    (void)read_prop_hex_rgb(g_right_hex_prop, &Rr,&Rg,&Rb, "#808080");
+                } else {
+                    if (!read_prop_hex_rgb(g_left_hex_custom,  &Lr,&Lg,&Lb, NULL)) {
+                        (void)read_prop_hex_rgb(g_left_hex_prop,  &Lr,&Lg,&Lb,  "#808080");
+                    }
+                    if (!read_prop_hex_rgb(g_right_hex_custom, &Rr,&Rg,&Rb, NULL)) {
+                        (void)read_prop_hex_rgb(g_right_hex_prop, &Rr,&Rg,&Rb, "#808080");
+                    }
+                    apply_static_rgb_brightness(&Lr, &Lg, &Lb);
+                    apply_static_rgb_brightness(&Rr, &Rg, &Rb);
+                }
 
                 if (Lr != last_l_r || Lg != last_l_g || Lb != last_l_b ||
                     Rr != last_r_r || Rg != last_r_g || Rb != last_r_b) {
@@ -747,22 +849,37 @@ int main(int argc, char **argv) {
                     cur_unified_b = last_unified_b = avg_b;
                 }
             } else {
-                char val[PROP_VALUE_MAX] = {0};
-                int n = __system_property_get(g_prop, val);
-                if (n <= 0) {
-                    strncpy(val, "#808080", sizeof(val)-1);
-                    val[sizeof(val)-1]='\0';
-                }
                 int r=128,g=128,b=128;
-                if (!parse_hex_rgb(val, &r,&g,&b)) { r=g=b=128; }
+                if (effect_is_none) {
+                    /* In Follow Screen Brightness mode the GammaRgbSampler
+                     * already writes the brightness-scaled value into rgb_hex;
+                     * reading rgb_hex_custom and scaling here would race the
+                     * sampler and cause flicker. Defer to rgb_hex in that
+                     * mode. In manual LED-brightness mode we read the unscaled
+                     * custom hex and scale ourselves (mode=1 ignores led_level).
+                     */
+                    char scl[PROP_VALUE_MAX] = {0};
+                    bool follow_brightness =
+                        (__system_property_get(g_scale_prop, scl) > 0 && scl[0] == '1');
+                    if (follow_brightness) {
+                        (void)read_prop_hex_rgb(g_prop, &r, &g, &b, "#808080");
+                    } else {
+                        if (!read_prop_hex_rgb(g_prop_custom, &r, &g, &b, NULL)) {
+                            (void)read_prop_hex_rgb(g_prop, &r, &g, &b, "#808080");
+                        }
+                        apply_static_rgb_brightness(&r, &g, &b);
+                    }
+                } else {
+                    /* Screen RGB (follow): sampler already pre-scales rgb_hex. */
+                    (void)read_prop_hex_rgb(g_prop, &r, &g, &b, "#808080");
+                }
 
-                /* Normal brightness rules for all non-1–5 effects (including none/follow):
-                 *   #000000 => led_level = 0
-                 *   anything else => led_level = 100
-                 *
-                 * We skip this on the first frame after leaving 1–5 so that
-                 * the explicit led_level=100 we wrote in the transition block
-                 * always wins at that point.
+                /* led_level for non-1–5 effects:
+                 *   #000000  => 0
+                 *   otherwise => 100 (mode=1 ignores led_level anyway; for
+                 *                     follow, sampler owns brightness)
+                 * Skip on the first frame after leaving 1–5 so the explicit
+                 * led_level=100 from the transition block always wins.
                  */
                 if (!just_left_hw_effect) {
                     int desired_level = (r == 0 && g == 0 && b == 0) ? 0 : 100;
