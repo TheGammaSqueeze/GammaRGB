@@ -1,100 +1,123 @@
-/*
- * gammargbairx.c — Property→singleadc-joy LED driver with Thor-style CLI,
- *                   split/unified color selection, and effect modes 1–5
- *
- * Build:
- *   /work/android-ndk-r27c/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android33-clang \
- *     -march=armv8-a+crypto+simd -O3 -funroll-loops -fomit-frame-pointer -flto -ffast-math \
- *     gammargbairx.c -o gammargbairx -lm
- *
- * Notes:
- * - Uses Anbernic singleadc-joypad sysfs interface:
- *     /sys/bus/platform/devices/singleadc-joypad/enable
- *     /sys/bus/platform/devices/singleadc-joypad/led_mode
- *     /sys/bus/platform/devices/singleadc-joypad/led_level
- *     /sys/bus/platform/devices/singleadc-joypad/led_speed
- *     /sys/bus/platform/devices/singleadc-joypad/led_switch
- *     /sys/bus/platform/devices/singleadc-joypad/custum_rgb_r
- *     /sys/bus/platform/devices/singleadc-joypad/custum_rgb_g
- *     /sys/bus/platform/devices/singleadc-joypad/custum_rgb_b
- *     /sys/bus/platform/devices/singleadc-joypad/led_set
- *     /sys/bus/platform/devices/singleadc-joypad/Led_rgb_r1
- *     /sys/bus/platform/devices/singleadc-joypad/Led_rgb_g1
- *     /sys/bus/platform/devices/singleadc-joypad/Led_rgb_b1
- *     /sys/bus/platform/devices/singleadc-joypad/Led_rgb_r2
- *     /sys/bus/platform/devices/singleadc-joypad/Led_rgb_g2
- *     /sys/bus/platform/devices/singleadc-joypad/Led_rgb_b2
- *
- * - Thor-style behavior:
- *     • Default unified color from persist.gammaos.primary.rgb_hex
- *     • Split mode if persist.gammaos.rgb.color_split==1 AND
- *       persist.gammaos.rgb.effect=="none":
- *         left from  persist.gammaos.rgb.left_hex
- *         right from persist.gammaos.rgb.right_hex
- *     • Calibration flags: --gain-*, --hue-*, --c-*, --m-*, --y-*
- *     • Optional --rt, FPS override, etc.
- *
- * - Effect integration (persist.gammaos.rgb.effect):
- *     • "1","2","3","4","5" => hardware effect modes:
- *           led_mode = 2,3,4,5,6 respectively.
- *         In these modes we:
- *           - Fill custum_rgb_r/g/b with the main color
- *           - Fill Led_rgb_r2/g2/b2 with the main color
- *           - Fill Led_rgb_r1/g1/b1 with the "follow" color from
- *             persist.gammaos.primary.rgb_hex_follow, or white (#FFFFFF)
- *             if that prop is missing/invalid.
- *           - led_level is driven by:
- *               * If persist.gammaos.rgb.scale_with_brightness == "1":
- *                     led_level = int(debug.tracing.screen_brightness * 100)
- *                 else:
- *                     led_level derived from persist.gammaos.rgb.led_brightness
- *                     (0–255) mapped to 0–100, default 255 (→100) if missing.
- *                     This matches GammaRgbSampler.applyStaticLedBrightness so
- *                     the same slider in JoystickLedPicker controls brightness
- *                     across Screen RGB, static, and effect modes.
- *           - led_speed from persist.gammaos.rgb.effect_speed (0–255),
- *             default 20 if invalid.
- *
- *     • Any other value (including "none", "follow", arbitrary strings/numbers not 1–5):
- *           - led_mode forced back to 1
- *           - led_speed forced to 0
- *           - led_level rules in unified mode:
- *               * If effect=="none": led_level = 100
- *               * Else (non-1..5 effect like "follow"):
- *                     - If persist.gammaos.primary.rgb_hex == "#000000":
- *                           led_level = 0
- *                       else:
- *                           led_level = 100
- *           - On transition from 1–5 → any non-1..5 value, we force led_level=100
- *             once, then apply the above rules from the next frame.
- */
+// gammargb.c
+// AYANEO Pocket Air Mini: Property-driven joystick ring LED driver via /dev/rz_led
+//
+// Hardware interface:
+// - /dev/rz_led expects 24-byte frames (8 LEDs * 3 bytes)
+// - Before each write: ioctl(fd, 0x40045201, &sel)
+// - Verified selector mapping:
+//     sel = 0 -> RIGHT ring
+//     sel = 1 -> LEFT ring
+// - IMPORTANT: We always write RIGHT first, then LEFT (stock behavior)
+//
+// Properties:
+// - persist.gammaos.primary.rgb_hex            (main color, sampler-scaled in follow paths)
+// - persist.gammaos.primary.rgb_hex_custom     (user-chosen unscaled main color for static)
+// - persist.gammaos.primary.rgb_hex_follow     (secondary "follow" color used by effects 1-5)
+// - persist.gammaos.rgb.effect                 ("none", "follow", or "1".."5")
+// - persist.gammaos.rgb.color_split            ("1" enables split in static "none" only)
+// - persist.gammaos.rgb.left_hex               (sampler-scaled left ring color in split static)
+// - persist.gammaos.rgb.right_hex              (sampler-scaled right ring color in split static)
+// - persist.gammaos.rgb.left_hex_custom        (user-chosen unscaled left ring color)
+// - persist.gammaos.rgb.right_hex_custom       (user-chosen unscaled right ring color)
+// - sys.screen.state                           ("on"/"off")
+//
+// Effect tuning properties:
+// - persist.gammaos.rgb.effect_speed           (0..255, default 20)
+// - persist.gammaos.rgb.led_brightness         (0..255, default 255) - manual LED slider
+// - persist.gammaos.rgb.min_led_brightness     (0..255, default 14) - floor for non-black colors
+// - persist.gammaos.rgb.scale_with_brightness  ("1" follows screen brightness via sampler)
+// - debug.tracing.screen_brightness            (0.0..1.0)
+//
+// Brightness model:
+// - Effects 1..5 render frames in user space at 60 FPS. The daemon multiplies the
+//   per-pixel RGB by scale_level(level_1_100). When scale_with_brightness == 1 the
+//   level comes from debug.tracing.screen_brightness; otherwise it is derived from
+//   led_brightness (0..255 mapped to 1..100).
+// - Static modes ("none", "none"+split, and unrecognized non-empty effect strings)
+//   write a single frame per change. When scale_with_brightness == 1 the daemon
+//   reads the sampler-scaled rgb_hex / left_hex / right_hex and avoids any extra
+//   scaling so it does not race the sampler. When scale_with_brightness == 0 the
+//   daemon reads the unscaled rgb_hex_custom / left_hex_custom / right_hex_custom
+//   and multiplies the RGB channels itself by led_brightness/255, with a
+//   min_led_brightness floor so low slider values dim but do not extinguish a
+//   non-black colour.
+// - Follow mode ("follow") always reads rgb_hex; the GammaRgbSampler in
+//   SurfaceFlinger owns brightness for that path.
+//
+// Modes:
+// - effect == "none" (or missing/empty): static mode
+//     * If color_split == "1": split static using left/right hex (custom or sampler-scaled)
+//     * Else: unified static using rgb_hex / rgb_hex_custom (immediate update on change)
+//
+// - effect == "follow": unified follow mode using rgb_hex with smooth fades
+//
+// - effect == "1".."5": animated effects at 60 FPS (always writes frames)
+//
+// Effect mapping (user-space animations on /dev/rz_led):
+//   1 = swirl    (rainbow swirl around ring)
+//   2 = fade     (all LEDs same color, vivid RGB-edge cycle)
+//   3 = twinkle  (per-LED vivid colors with smooth easing on RGB-edge cycle)
+//   4 = breath   (all LEDs breathe using main color from rgb_hex)
+//   5 = chase    (dim base main + moving highlight of follow color)
+//
+// CLI:
+//   gammargb [prop] [fps] [flags...]
+//     prop: overrides unified main color property (default persist.gammaos.primary.rgb_hex)
+//     fps : poll FPS for non-effect modes only (default 30). Effects always run at 60 FPS.
+// Flags:
+//   --rt
+//   --grb | --rgb
+//   --maxb=N          (0..255, clamp per-channel maximum, default 255)
+//   --enable-each     (accepted for compatibility, ignored on this device)
+//   Calibration flags (Thor style):
+//     --gain-r=F   --gain-g=F   --gain-b=F
+//     --hue-r=F    --hue-g=F    --hue-b=F
+//     --c-green=F  --c-blue=F
+//     --m-red=F    --m-blue=F
+//     --y-red=F    --y-green=F
+//
+// Build (example):
+//   aarch64-linux-android33-clang -O3 -ffast-math -flto gammargb.c -o gammargb -lm
 
 #define _GNU_SOURCE
 #include <errno.h>
 #include <fcntl.h>
+#include <math.h>
+#include <sched.h>
 #include <signal.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/stat.h>
-#include <sys/time.h>
-#include <sys/types.h>
+#include <sys/ioctl.h>
+#include <sys/system_properties.h> // __system_property_get, PROP_VALUE_MAX
 #include <time.h>
 #include <unistd.h>
-#include <sched.h>
-#include <limits.h>
-#include <sys/system_properties.h> // __system_property_get
 
-/* ---------- singleadc-joypad sysfs base ---------- */
-#define SYSFS_BASE   "/sys/bus/platform/devices/singleadc-joypad"
+#ifndef RZ_LED_DEV
+#define RZ_LED_DEV "/dev/rz_led"
+#endif
 
-/* ---------- Timing constants ---------- */
-#define DEFAULT_FPS  12     /* update cadence */
-#define FADE_STEPS   10     /* smooth steps per change */
+#define RZ_LED_IOCTL_SELECT_RING 0x40045201
 
-/* ---------- CLI/props ---------- */
+enum rz_ring_sel {
+    RZ_RING_RIGHT = 0,
+    RZ_RING_LEFT  = 1,
+};
+
+typedef enum {
+    ORDER_GRB = 0,
+    ORDER_RGB = 1,
+} color_order_t;
+
+static color_order_t g_order = ORDER_GRB;
+static int g_maxb = 255;
+
+#define FADE_STEPS 60
+
+/* ---------------- Properties ---------------- */
+
 static const char *g_prop             = "persist.gammaos.primary.rgb_hex";
 static const char *g_prop_custom      = "persist.gammaos.primary.rgb_hex_custom";
 static const char *g_prop_follow      = "persist.gammaos.primary.rgb_hex_follow";
@@ -104,27 +127,66 @@ static const char *g_left_hex_prop    = "persist.gammaos.rgb.left_hex";
 static const char *g_right_hex_prop   = "persist.gammaos.rgb.right_hex";
 static const char *g_left_hex_custom  = "persist.gammaos.rgb.left_hex_custom";
 static const char *g_right_hex_custom = "persist.gammaos.rgb.right_hex_custom";
-static const char *g_screen_prop      = "sys.screen.state";               /* "on"/"off" */
-static const char *g_led_bri_prop     = "persist.gammaos.rgb.led_brightness"; /* 0–255 */
+static const char *g_screen_prop      = "sys.screen.state";
+
+static const char *g_led_bri_prop     = "persist.gammaos.rgb.led_brightness";       // 0..255
+static const char *g_min_led_bri_prop = "persist.gammaos.rgb.min_led_brightness";   // 0..255
 static const char *g_scale_prop       = "persist.gammaos.rgb.scale_with_brightness";
-static const char *g_speed_prop       = "persist.gammaos.rgb.effect_speed"; /* 0–255 */
-static const char *g_bright_prop      = "debug.tracing.screen_brightness";  /* 0.0–1.0 */
+static const char *g_speed_prop       = "persist.gammaos.rgb.effect_speed";         // 0..255
+static const char *g_bright_prop      = "debug.tracing.screen_brightness";          // 0.0..1.0
 
-static int   g_fps         = DEFAULT_FPS;
-static bool  g_enable_each = false; /* parsed but unused; kept for CLI parity */
+/* ---------------- Poll FPS ---------------- */
 
-/* ---------- Calibration (from Thor) ---------- */
+static int g_fps = 30;
+static bool g_enable_each = false; // accepted for compatibility, ignored
+
+/* ---------------- Device fd + caches ---------------- */
+
+static int g_fd_led = -1;
+
+// unified cache (scaled RGB after brightness)
+static int last_r = -1, last_g = -1, last_b = -1;
+
+// split cache (scaled RGB after brightness)
+static int last_l_r = -1, last_l_g = -1, last_l_b = -1;
+static int last_rr  = -1, last_rg  = -1, last_rb  = -1;
+
+typedef enum {
+    MODE_UNIFIED = 0,
+    MODE_SPLIT   = 1,
+    MODE_EFFECT  = 2,
+} run_mode_t;
+
+static run_mode_t last_mode = (run_mode_t)-1;
+static int last_effect_value = 0;
+static bool last_follow_mode = false;
+
+/* ---------------- Calibration controls ---------------- */
+
 static float g_gain_r = 1.0f, g_gain_g = 1.0f, g_gain_b = 1.0f;
 static float g_hue_r  = 0.0f, g_hue_g  = 0.0f, g_hue_b  = 0.0f;
-static float g_c_wg   = 1.0f, g_c_wb   = 1.0f; /* cyan distribute to G/B */
-static float g_m_wr   = 1.0f, g_m_wb   = 1.0f; /* magenta distribute to R/B */
-static float g_y_wr   = 1.0f, g_y_wg   = 1.0f; /* yellow distribute to R/G */
+static float g_c_wg   = 1.0f, g_c_wb   = 1.0f;
+static float g_m_wr   = 1.0f, g_m_wb   = 1.0f;
+static float g_y_wr   = 1.0f, g_y_wg   = 1.0f;
+
+/* ---------------- Utilities ---------------- */
+
+static inline int clampi(int v, int lo, int hi) {
+    if (v < lo) return lo;
+    if (v > hi) return hi;
+    return v;
+}
+
+static inline int clamp255(int v) {
+    return clampi(v, 0, 255);
+}
 
 static inline float clampf(float v, float lo, float hi) {
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
 }
+
 static float parse_float(const char *s, float def) {
     if (!s || !*s) return def;
     char *end = NULL;
@@ -133,10 +195,44 @@ static float parse_float(const char *s, float def) {
     return v;
 }
 
-/* Apply RGB+CMY calibration (gain/hue/secondary blend). */
+static inline long long mono_ns(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (long long)ts.tv_sec * 1000000000LL + ts.tv_nsec;
+}
+
+static int write_all(int fd, const void *buf, size_t len) {
+    const uint8_t *p = (const uint8_t *)buf;
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, p + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        off += (size_t)n;
+    }
+    return 0;
+}
+
+static int wait_for_path(const char *p, int ms_timeout) {
+    const int step_ms = 100;
+    int waited = 0;
+    while (waited < ms_timeout) {
+        if (access(p, F_OK) == 0) return 0;
+        usleep((useconds_t)step_ms * 1000u);
+        waited += step_ms;
+    }
+    return access(p, F_OK);
+}
+
+/* ---------------- Calibration (gain, hue, CMY blend) ---------------- */
+
 static void apply_calibration(int *R, int *G, int *B) {
     if (!R || !G || !B) return;
+
     int r_in = *R, g_in = *G, b_in = *B;
+
     if (r_in < 0) r_in = 0; if (r_in > 255) r_in = 255;
     if (g_in < 0) g_in = 0; if (g_in > 255) g_in = 255;
     if (b_in < 0) b_in = 0; if (b_in > 255) b_in = 255;
@@ -145,39 +241,54 @@ static void apply_calibration(int *R, int *G, int *B) {
     float g = (float)g_in / 255.0f;
     float b = (float)b_in / 255.0f;
 
-    /* Gain */
-    r *= g_gain_r; g *= g_gain_g; b *= g_gain_b;
-    if (r < 0.0f) r = 0.0f; if (g < 0.0f) g = 0.0f; if (b < 0.0f) b = 0.0f;
+    r *= g_gain_r;
+    g *= g_gain_g;
+    b *= g_gain_b;
 
-    /* Yellow (R+G) */
+    if (r < 0.0f) r = 0.0f;
+    if (g < 0.0f) g = 0.0f;
+    if (b < 0.0f) b = 0.0f;
+
+    // Yellow (R+G)
     {
         float y = (r < g) ? r : g;
         if (y > 0.0f) {
-            float r_only = r - y, g_only = g - y;
-            float r_y = y * g_y_wr, g_y = y * g_y_wg;
-            r = r_only + r_y; g = g_only + g_y;
-        }
-    }
-    /* Cyan (G+B) */
-    {
-        float c = (g < b) ? g : b;
-        if (c > 0.0f) {
-            float g_only = g - c, b_only = b - c;
-            float g_c = c * g_c_wg, b_c = c * g_c_wb;
-            g = g_only + g_c; b = b_only + b_c;
-        }
-    }
-    /* Magenta (R+B) */
-    {
-        float m = (r < b) ? r : b;
-        if (m > 0.0f) {
-            float r_only = r - m, b_only = b - m;
-            float r_m = m * g_m_wr, b_m = m * g_m_wb;
-            r = r_only + r_m; b = b_only + b_m;
+            float r_only = r - y;
+            float g_only = g - y;
+            float r_y = y * g_y_wr;
+            float g_y = y * g_y_wg;
+            r = r_only + r_y;
+            g = g_only + g_y;
         }
     }
 
-    /* Hue cross-talk */
+    // Cyan (G+B)
+    {
+        float c = (g < b) ? g : b;
+        if (c > 0.0f) {
+            float g_only = g - c;
+            float b_only = b - c;
+            float g_c = c * g_c_wg;
+            float b_c = c * g_c_wb;
+            g = g_only + g_c;
+            b = b_only + b_c;
+        }
+    }
+
+    // Magenta (R+B)
+    {
+        float m = (r < b) ? r : b;
+        if (m > 0.0f) {
+            float r_only = r - m;
+            float b_only = b - m;
+            float r_m = m * g_m_wr;
+            float b_m = m * g_m_wb;
+            r = r_only + r_m;
+            b = b_only + b_m;
+        }
+    }
+
+    // Hue cross-talk
     {
         float hr = clampf(g_hue_r, -1.0f, 1.0f);
         float hg = clampf(g_hue_g, -1.0f, 1.0f);
@@ -186,137 +297,207 @@ static void apply_calibration(int *R, int *G, int *B) {
         if (hr != 0.0f && r > 0.0f) {
             float amount = r * ((hr > 0.0f) ? hr : -hr);
             if (amount > r) amount = r;
-            if (hr > 0.0f) { r -= amount; g += amount; }
-            else           { r -= amount; b += amount; }
+            r -= amount;
+            if (hr > 0.0f) g += amount; else b += amount;
         }
         if (hg != 0.0f && g > 0.0f) {
             float amount = g * ((hg > 0.0f) ? hg : -hg);
             if (amount > g) amount = g;
-            if (hg > 0.0f) { g -= amount; b += amount; }
-            else           { g -= amount; r += amount; }
+            g -= amount;
+            if (hg > 0.0f) b += amount; else r += amount;
         }
         if (hb != 0.0f && b > 0.0f) {
             float amount = b * ((hb > 0.0f) ? hb : -hb);
             if (amount > b) amount = b;
-            if (hb > 0.0f) { b -= amount; r += amount; }
-            else           { b -= amount; g += amount; }
+            b -= amount;
+            if (hb > 0.0f) r += amount; else g += amount;
         }
     }
 
     r = clampf(r, 0.0f, 1.0f);
     g = clampf(g, 0.0f, 1.0f);
     b = clampf(b, 0.0f, 1.0f);
+
     *R = (int)(r * 255.0f + 0.5f);
     *G = (int)(g * 255.0f + 0.5f);
     *B = (int)(b * 255.0f + 0.5f);
 }
 
-/* ---------- hex helpers ---------- */
+/* ---------------- Hex parsing ---------------- */
+
 static inline int nibble(char c) {
     if (c >= '0' && c <= '9') return (int)(c - '0');
     if (c >= 'a' && c <= 'f') return (int)(c - 'a' + 10);
     if (c >= 'A' && c <= 'F') return (int)(c - 'A' + 10);
     return -1;
 }
+
 static inline int hexpair_to_u8(char hi, char lo) {
-    int h = nibble(hi), l = nibble(lo);
+    int h = nibble(hi);
+    int l = nibble(lo);
     if (h < 0 || l < 0) return -1;
     return ((h << 4) | l);
 }
+
 static bool parse_hex_rgb(const char *in, int *r, int *g, int *b) {
+    // Accept "#RRGGBB", "RRGGBB", "#AARRGGBB", "AARRGGBB"
     const char *p = in;
     if (!p || !*p) return false;
     if (*p == '#') p++;
     size_t n = strnlen(p, 16);
-    if (n != 6 && n != 8) return false; /* accept AARRGGBB / RRGGBB */
+    if (n != 6 && n != 8) return false;
+
     const char *rgb = p;
-    if (n == 8) rgb = p + 2; /* drop AA */
-    *r = hexpair_to_u8(rgb[0], rgb[1]);
-    *g = hexpair_to_u8(rgb[2], rgb[3]);
-    *b = hexpair_to_u8(rgb[4], rgb[5]);
-    if (*r < 0 || *g < 0 || *b < 0) return false;
+    if (n == 8) rgb = p + 2;
+
+    int R = hexpair_to_u8(rgb[0], rgb[1]);
+    int G = hexpair_to_u8(rgb[2], rgb[3]);
+    int B = hexpair_to_u8(rgb[4], rgb[5]);
+    if (R < 0 || G < 0 || B < 0) return false;
+
+    *r = R; *g = G; *b = B;
     return true;
 }
 
-/* ---------- props helpers ---------- */
-static inline int is_effect_none(const char* s) {
-    if (!s) return 0;
-    return ( (s[0]=='n'||s[0]=='N') &&
-             (s[1]=='o'||s[1]=='O') &&
-             (s[2]=='n'||s[2]=='N') &&
-             (s[3]=='e'||s[3]=='E') && s[4]=='\0');
+// Uses fallback for missing OR invalid values when fallback is non-NULL.
+// When fallback is NULL, returns 0 without modifying *r,*g,*b on missing/invalid.
+static int read_prop_hex_rgb(const char *prop, int *r, int *g, int *b, const char *fallback) {
+    char val[PROP_VALUE_MAX] = {0};
+    int n = __system_property_get(prop, val);
+    if (n > 0 && parse_hex_rgb(val, r, g, b)) return 1;
+    if (fallback && parse_hex_rgb(fallback, r, g, b)) return 1;
+    return 0;
 }
+
+/* ---------------- String helpers ---------------- */
+
+static inline char tolower_ascii(char c) {
+    if (c >= 'A' && c <= 'Z') return (char)(c - 'A' + 'a');
+    return c;
+}
+
+static bool streq_case(const char *a, const char *b) {
+    if (!a || !b) return false;
+    while (*a && *b) {
+        if (tolower_ascii(*a) != tolower_ascii(*b)) return false;
+        a++; b++;
+    }
+    return (*a == '\0' && *b == '\0');
+}
+
+/* ---------------- Screen + effect prop parsing ---------------- */
+
 static inline bool is_screen_on(void) {
     char st[PROP_VALUE_MAX] = {0};
     int n = __system_property_get(g_screen_prop, st);
-    if (n <= 0) return true; /* default to on */
-    return (st[0]=='o'||st[0]=='O') && (st[1]=='n'||st[1]=='N') && st[2]=='\0';
-}
-static int read_prop_hex_rgb(const char* prop, int* r, int* g, int* b, const char* fallback) {
-    char val[PROP_VALUE_MAX] = {0};
-    int n = __system_property_get(prop, val);
-    if (n <= 0 && fallback) {
-        strncpy(val, fallback, sizeof(val)-1);
-        val[sizeof(val)-1] = '\0';
-    }
-    if (!parse_hex_rgb(val, r, g, b)) return 0;
-    return 1;
+    if (n <= 0) return true;
+    return (tolower_ascii(st[0]) == 'o') && (tolower_ascii(st[1]) == 'n') && st[2] == '\0';
 }
 
-/* Read persist.gammaos.rgb.led_brightness (0–255). Default 255 if missing. */
+typedef struct {
+    bool effect_is_none;
+    bool effect_is_follow;
+    int  effect_value; // 0 or 1..5
+} effect_sel_t;
+
+static effect_sel_t read_effect_sel(void) {
+    effect_sel_t out;
+    out.effect_is_none = true;
+    out.effect_is_follow = false;
+    out.effect_value = 0;
+
+    char ef[PROP_VALUE_MAX] = {0};
+    int n = __system_property_get(g_effect_prop, ef);
+    if (n <= 0 || ef[0] == '\0') {
+        out.effect_is_none = true;
+        return out;
+    }
+
+    if (streq_case(ef, "none")) {
+        out.effect_is_none = true;
+        return out;
+    }
+
+    if (streq_case(ef, "follow")) {
+        out.effect_is_none = false;
+        out.effect_is_follow = true;
+        return out;
+    }
+
+    char *end = NULL;
+    errno = 0;
+    long v = strtol(ef, &end, 10);
+    if (errno == 0 && end != ef && *end == '\0' && v >= 1 && v <= 5) {
+        out.effect_is_none = false;
+        out.effect_value = (int)v;
+        return out;
+    }
+
+    // Any other string: treat as unified static (split disabled)
+    out.effect_is_none = false;
+    return out;
+}
+
+static bool read_split_enabled(void) {
+    char sp[PROP_VALUE_MAX] = {0};
+    int n = __system_property_get(g_split_prop, sp);
+    return (n > 0 && sp[0] == '1');
+}
+
+/* ---------------- Brightness props ---------------- */
+
+/* Read persist.gammaos.rgb.led_brightness (0-255). Default 255 if missing. */
 static int get_led_brightness_prop(void) {
     char val[PROP_VALUE_MAX] = {0};
     if (__system_property_get(g_led_bri_prop, val) > 0) {
         char *end = NULL;
         long v = strtol(val, &end, 10);
         if (end != val && *end == '\0') {
-            if (v < 0)   v = 0;
-            if (v > 255) v = 255;
-            return (int)v;
+            return clampi((int)v, 0, 255);
         }
     }
     return 255;
 }
 
-/* Read persist.gammaos.rgb.min_led_brightness (0–255). Default 14 if missing.
+/* Read persist.gammaos.rgb.min_led_brightness (0-255). Default 14 if missing.
  * Mirrors the floor GammaRgbSampler uses so a very low slider value never
- * fully kills a non-black colour — the LED stays dim but visible.
+ * fully kills a non-black colour - the LED stays dim but visible.
  */
 static int get_min_led_brightness_prop(void) {
     char val[PROP_VALUE_MAX] = {0};
-    if (__system_property_get("persist.gammaos.rgb.min_led_brightness", val) > 0) {
+    if (__system_property_get(g_min_led_bri_prop, val) > 0) {
         char *end = NULL;
         long v = strtol(val, &end, 10);
         if (end != val && *end == '\0') {
-            if (v < 0)   v = 0;
-            if (v > 255) v = 255;
-            return (int)v;
+            return clampi((int)v, 0, 255);
         }
     }
     return 14;
 }
 
-/* Apply static brightness scaling to R,G,B (0..255) in-place. Used for
- * effect=none where the singleadc-joypad driver in mode=1 renders
- * custum_rgb_r/g/b directly and does NOT honour led_level, so we must scale
- * the RGB payload ourselves.
+static bool follow_screen_brightness_enabled(void) {
+    char scl[PROP_VALUE_MAX] = {0};
+    return (__system_property_get(g_scale_prop, scl) > 0 && scl[0] == '1');
+}
+
+/* Apply static brightness scaling to R,G,B (0..255) in-place. Used for the
+ * static / split / unrecognized-effect paths where the daemon writes the LED
+ * frame directly and there is no hardware brightness register.
  *
  * Scale source:
- *   persist.gammaos.rgb.scale_with_brightness == "1" → debug.tracing.screen_brightness (0..1)
- *   else                                             → persist.gammaos.rgb.led_brightness / 255
+ *   persist.gammaos.rgb.scale_with_brightness == "1" -> debug.tracing.screen_brightness (0..1)
+ *   else                                             -> persist.gammaos.rgb.led_brightness / 255
  *
- * Floor: if the *input* colour is not #000000, the effective scale is clamped
- *        to min_led_brightness/255 so low slider values dim but do not
- *        extinguish. A true #000000 request passes through untouched.
+ * Floor: if the input colour is not #000000, the effective scale is clamped to
+ *        min_led_brightness/255 so low slider values dim but do not extinguish.
+ *        A true #000000 request passes through untouched.
  */
 static void apply_static_rgb_brightness(int *r, int *g, int *b) {
     if (!r || !g || !b) return;
     const bool input_is_black = (*r == 0 && *g == 0 && *b == 0);
 
     float f = 1.0f;
-    char scale[PROP_VALUE_MAX] = {0};
-    int have_scale = __system_property_get(g_scale_prop, scale);
-    if (have_scale > 0 && scale[0] == '1') {
+    if (follow_screen_brightness_enabled()) {
         char bval[PROP_VALUE_MAX] = {0};
         if (__system_property_get(g_bright_prop, bval) > 0) {
             char *end = NULL;
@@ -338,17 +519,56 @@ static void apply_static_rgb_brightness(int *r, int *g, int *b) {
     int nr = (int)((*r) * f + 0.5f);
     int ng = (int)((*g) * f + 0.5f);
     int nb = (int)((*b) * f + 0.5f);
-    if (nr < 0) nr = 0; if (nr > 255) nr = 255;
-    if (ng < 0) ng = 0; if (ng > 255) ng = 255;
-    if (nb < 0) nb = 0; if (nb > 255) nb = 255;
-    *r = nr; *g = ng; *b = nb;
+    *r = clamp255(nr);
+    *g = clamp255(ng);
+    *b = clamp255(nb);
 }
 
-/* Effect 1–5 brightness (hardware led_level, 0..100). */
+/* ---------------- Static colour readers ---------------- */
+
+/* Resolve the unified static colour. In follow-screen-brightness mode the
+ * sampler pre-scales rgb_hex; otherwise read the unscaled rgb_hex_custom and
+ * apply the manual brightness slider here.
+ */
+static void read_unified_static_color(int *r, int *g, int *b) {
+    if (follow_screen_brightness_enabled()) {
+        (void)read_prop_hex_rgb(g_prop, r, g, b, "#000000");
+        return;
+    }
+    if (!read_prop_hex_rgb(g_prop_custom, r, g, b, NULL)) {
+        (void)read_prop_hex_rgb(g_prop, r, g, b, "#000000");
+    }
+    apply_static_rgb_brightness(r, g, b);
+}
+
+/* Resolve the split static colours. Same sampler-vs-manual split as the
+ * unified path, applied per side.
+ */
+static void read_split_static_colors(int *Lr, int *Lg, int *Lb,
+                                     int *Rr, int *Rg, int *Rb) {
+    if (follow_screen_brightness_enabled()) {
+        (void)read_prop_hex_rgb(g_left_hex_prop,  Lr, Lg, Lb, "#000000");
+        (void)read_prop_hex_rgb(g_right_hex_prop, Rr, Rg, Rb, "#000000");
+        return;
+    }
+    if (!read_prop_hex_rgb(g_left_hex_custom, Lr, Lg, Lb, NULL)) {
+        (void)read_prop_hex_rgb(g_left_hex_prop, Lr, Lg, Lb, "#000000");
+    }
+    if (!read_prop_hex_rgb(g_right_hex_custom, Rr, Rg, Rb, NULL)) {
+        (void)read_prop_hex_rgb(g_right_hex_prop, Rr, Rg, Rb, "#000000");
+    }
+    apply_static_rgb_brightness(Lr, Lg, Lb);
+    apply_static_rgb_brightness(Rr, Rg, Rb);
+}
+
+/* ---------------- Effect tuning props ---------------- */
+
+/* Effect 1-5 brightness as 1..100. When scale_with_brightness == 1 it tracks
+ * debug.tracing.screen_brightness; otherwise it is derived from the manual
+ * led_brightness slider (0..255 -> 1..100).
+ */
 static int get_effect_led_level(void) {
-    char scale[PROP_VALUE_MAX] = {0};
-    if (__system_property_get(g_scale_prop, scale) > 0 && scale[0] == '1') {
-        /* Follow Screen Brightness ON: drive led_level from screen brightness. */
+    if (follow_screen_brightness_enabled()) {
         char bval[PROP_VALUE_MAX] = {0};
         if (__system_property_get(g_bright_prop, bval) > 0) {
             char *end = NULL;
@@ -356,250 +576,460 @@ static int get_effect_led_level(void) {
             if (end != bval) {
                 if (f < 0.0f) f = 0.0f;
                 if (f > 1.0f) f = 1.0f;
-                int lvl = (int)(f * 100.0f);
-                if (lvl < 1)   lvl = 1;
-                if (lvl > 100) lvl = 100;
-                return lvl;
+                int lvl = (int)(f * 100.0f + 0.5f);
+                return clampi(lvl, 1, 100);
             }
         }
         return 100;
-    } else {
-        /* Follow Screen Brightness OFF: use the manual led_brightness slider
-         * (persist.gammaos.rgb.led_brightness, 0–255). Map to led_level 0..100.
-         * Kernel led_level multiplies input by 2.55 internally, so 100 = full.
-         */
-        int bri = get_led_brightness_prop();
-        int lvl = (bri * 100 + 127) / 255;
-        if (lvl < 0)   lvl = 0;
-        if (lvl > 100) lvl = 100;
-        return lvl;
     }
+
+    int bri = get_led_brightness_prop();
+    int lvl = (bri * 100 + 127) / 255;
+    return clampi(lvl, 1, 100);
 }
 
-/* Effect 1–5 speed */
 static int get_effect_speed(void) {
+    // Returns 0..255 (default 20)
     char sv[PROP_VALUE_MAX] = {0};
     if (__system_property_get(g_speed_prop, sv) > 0) {
         char *end = NULL;
+        errno = 0;
         long v = strtol(sv, &end, 10);
-        if (end != sv && *end == '\0' && v >= 0 && v <= 255) {
+        if (errno == 0 && end != sv && *end == '\0' && v >= 0 && v <= 255) {
             return (int)v;
         }
     }
     return 20;
 }
 
-/* ---------- sysfs fds ---------- */
-static int fd_enable   = -1;
-static int fd_mode     = -1;
-static int fd_level    = -1;
-static int fd_speed    = -1;
-static int fd_switch   = -1;
-static int fd_cr       = -1;
-static int fd_cg       = -1;
-static int fd_cb       = -1;
-static int fd_led_set  = -1;
-static int fd_r1       = -1;
-static int fd_g1       = -1;
-static int fd_b1       = -1;
-static int fd_r2       = -1;
-static int fd_g2       = -1;
-static int fd_b2       = -1;
+/* ---------------- /dev/rz_led write path ---------------- */
 
-static int open_node(const char *name) {
-    char path[PATH_MAX];
-    snprintf(path, sizeof(path), SYSFS_BASE "/%s", name);
-    int fd = open(path, O_WRONLY | O_CLOEXEC);
-    if (fd < 0) {
-        fprintf(stderr, "open(%s): %s\n", path, strerror(errno));
-    }
-    return fd;
-}
-static void write_int_node(int fd, int v) {
-    if (fd < 0) return;
-    char buf[32];
-    int len = snprintf(buf, sizeof(buf), "%d", v);
-    lseek(fd, 0, SEEK_SET);
-    if (write(fd, buf, (size_t)len) < 0) {
-        fprintf(stderr, "write_int(%d): %s\n", v, strerror(errno));
-    }
+static int open_led_dev(void) {
+    return open(RZ_LED_DEV, O_WRONLY | O_CLOEXEC);
 }
 
-/* Init; only place we write "enable" */
-static int aw_fast_init(void) {
-    fd_enable  = open_node("enable");
-    fd_mode    = open_node("led_mode");
-    fd_level   = open_node("led_level");
-    fd_speed   = open_node("led_speed");
-    fd_switch  = open_node("led_switch");
-    fd_cr      = open_node("custum_rgb_r");
-    fd_cg      = open_node("custum_rgb_g");
-    fd_cb      = open_node("custum_rgb_b");
-    fd_led_set = open_node("led_set");
-    fd_r1      = open_node("Led_rgb_r1");
-    fd_g1      = open_node("Led_rgb_g1");
-    fd_b1      = open_node("Led_rgb_b1");
-    fd_r2      = open_node("Led_rgb_r2");
-    fd_g2      = open_node("Led_rgb_g2");
-    fd_b2      = open_node("Led_rgb_b2");
+static int ensure_led_fd(void) {
+    if (g_fd_led >= 0) return 0;
+    g_fd_led = open_led_dev();
+    return (g_fd_led >= 0) ? 0 : -1;
+}
 
-    if (fd_enable<0 || fd_mode<0 || fd_level<0 || fd_speed<0 ||
-        fd_switch<0 || fd_cr<0 || fd_cg<0 || fd_cb<0 || fd_led_set<0) {
-        fprintf(stderr, "ERROR: Missing singleadc-joypad core sysfs nodes\n");
-        return -1;
-    }
+static void close_led_fd(void) {
+    if (g_fd_led >= 0) close(g_fd_led);
+    g_fd_led = -1;
+}
 
-    write_int_node(fd_enable, 1);   /* only once */
-
-    write_int_node(fd_mode,   1);
-    write_int_node(fd_level,  100);
-    write_int_node(fd_speed,  0);
-    write_int_node(fd_switch, 1);
+static int write_ring_frame(int fd, enum rz_ring_sel sel, const uint8_t frame[24]) {
+    int selector = (int)sel;
+    if (ioctl(fd, RZ_LED_IOCTL_SELECT_RING, &selector) < 0) return -1;
+    if (write_all(fd, frame, 24) < 0) return -1;
     return 0;
 }
 
-/* Core color write */
-static void joy_push_color(int r, int g, int b) {
-    apply_calibration(&r, &g, &b);
-    if (r < 0) r = 0; if (r > 255) r = 255;
-    if (g < 0) g = 0; if (g > 255) g = 255;
-    if (b < 0) b = 0; if (b > 255) b = 255;
-
-    write_int_node(fd_switch, 1);
-    write_int_node(fd_cr, r);
-    write_int_node(fd_cg, g);
-    write_int_node(fd_cb, b);
-    write_int_node(fd_led_set, 1);
+static int send_frames_fd(int fd, const uint8_t left[24], const uint8_t right[24]) {
+    // RIGHT first, then LEFT
+    if (write_ring_frame(fd, RZ_RING_RIGHT, right) < 0) return -1;
+    if (write_ring_frame(fd, RZ_RING_LEFT,  left)  < 0) return -1;
+    return 0;
 }
 
-static void aw_push_both(int r, int g, int b) { joy_push_color(r, g, b); }
-static void aw_push_left(int r, int g, int b) { joy_push_color(r, g, b); }
-static void aw_push_right(int r, int g, int b){ joy_push_color(r, g, b); }
+static int send_frames_reopen(const uint8_t left[24], const uint8_t right[24]) {
+    if (ensure_led_fd() != 0) return -1;
+    if (send_frames_fd(g_fd_led, left, right) == 0) return 0;
 
-/* Fades */
-static void aw_fade_both(int *cur_r, int *cur_g, int *cur_b,
-                         int tr, int tg, int tb, int steps, int us_per_step) {
+    close_led_fd();
+    if (ensure_led_fd() != 0) return -1;
+    return send_frames_fd(g_fd_led, left, right);
+}
+
+/* ---------------- Frame encoding helpers ---------------- */
+
+static void set_pixel(uint8_t frame[24], int idx, int r, int g, int b) {
+    if (idx < 0 || idx > 7) return;
+
+    r = clamp255(r);
+    g = clamp255(g);
+    b = clamp255(b);
+
+    int maxb = clamp255(g_maxb);
+    if (r > maxb) r = maxb;
+    if (g > maxb) g = maxb;
+    if (b > maxb) b = maxb;
+
+    int base = idx * 3;
+    if (g_order == ORDER_GRB) {
+        frame[base + 0] = (uint8_t)g;
+        frame[base + 1] = (uint8_t)r;
+        frame[base + 2] = (uint8_t)b;
+    } else {
+        frame[base + 0] = (uint8_t)r;
+        frame[base + 1] = (uint8_t)g;
+        frame[base + 2] = (uint8_t)b;
+    }
+}
+
+static void fill_solid(uint8_t frame[24], int r, int g, int b) {
+    for (int i = 0; i < 8; i++) {
+        set_pixel(frame, i, r, g, b);
+    }
+}
+
+static inline void scale_level(int *r, int *g, int *b, int level_1_100) {
+    int lvl = clampi(level_1_100, 1, 100);
+    *r = clamp255(((*r) * lvl + 50) / 100);
+    *g = clamp255(((*g) * lvl + 50) / 100);
+    *b = clamp255(((*b) * lvl + 50) / 100);
+}
+
+/* ---------------- Static push helpers ---------------- */
+
+static int push_off(void) {
+    uint8_t z[24];
+    memset(z, 0, sizeof(z));
+    return send_frames_reopen(z, z);
+}
+
+static int push_solid_both(int r, int g, int b) {
+    apply_calibration(&r, &g, &b);
+    uint8_t left[24], right[24];
+    memset(left, 0, sizeof(left));
+    memset(right, 0, sizeof(right));
+    fill_solid(left,  r, g, b);
+    fill_solid(right, r, g, b);
+    return send_frames_reopen(left, right);
+}
+
+static int push_solid_split(int lr, int lg, int lb, int rr, int rg, int rb) {
+    apply_calibration(&lr, &lg, &lb);
+    apply_calibration(&rr, &rg, &rb);
+    uint8_t left[24], right[24];
+    memset(left, 0, sizeof(left));
+    memset(right, 0, sizeof(right));
+    fill_solid(left,  lr, lg, lb);
+    fill_solid(right, rr, rg, rb);
+    return send_frames_reopen(left, right);
+}
+
+/* Smooth fade for unified output (used in follow mode) */
+static void fade_both(int *cur_r, int *cur_g, int *cur_b,
+                      int tr, int tg, int tb,
+                      int steps, int us_per_step) {
+    if (!cur_r || !cur_g || !cur_b) return;
+    if (steps < 1) steps = 1;
+    if (us_per_step < 0) us_per_step = 0;
+
     int sr = *cur_r, sg = *cur_g, sb = *cur_b;
+
     for (int s = 1; s <= steps; s++) {
         int nr = sr + ((tr - sr) * s + steps / 2) / steps;
         int ng = sg + ((tg - sg) * s + steps / 2) / steps;
         int nb = sb + ((tb - sb) * s + steps / 2) / steps;
-        aw_push_both(nr, ng, nb);
-        usleep(us_per_step);
+
+        (void)push_solid_both(nr, ng, nb);
+
+        if (us_per_step > 0) usleep((useconds_t)us_per_step);
     }
+
     *cur_r = tr; *cur_g = tg; *cur_b = tb;
 }
 
-static void aw_fade_split(int *cl_r, int *cl_g, int *cl_b,
-                          int *cr_r, int *cr_g, int *cr_b,
-                          int Lr, int Lg, int Lb, int Rr, int Rg, int Rb,
-                          int steps, int us_per_step) {
-    int slr = *cl_r, slg = *cl_g, slb = *cl_b;
-    int srr = *cr_r, srg = *cr_g, srb = *cr_b;
+/* ---------------- Effect math ---------------- */
 
-    for (int s = 1; s <= steps; s++) {
-        int ln_r = slr + ((Lr - slr) * s + steps / 2) / steps;
-        int ln_g = slg + ((Lg - slg) * s + steps / 2) / steps;
-        int ln_b = slb + ((Lb - slb) * s + steps / 2) / steps;
-        int rn_r = srr + ((Rr - srr) * s + steps / 2) / steps;
-        int rn_g = srg + ((Rg - srg) * s + steps / 2) / steps;
-        int rn_b = srb + ((Rb - srb) * s + steps / 2) / steps;
+static float rnd_f01(void) {
+    return (float)rand() / (float)RAND_MAX;
+}
 
-        int avg_r = (ln_r + rn_r) / 2;
-        int avg_g = (ln_g + rn_g) / 2;
-        int avg_b = (ln_b + rn_b) / 2;
+static float wrap01(float t) {
+    while (t < 0.0f) t += 1.0f;
+    while (t >= 1.0f) t -= 1.0f;
+    return t;
+}
 
-        joy_push_color(avg_r, avg_g, avg_b);
-        usleep(us_per_step);
+static float approach_circular(float cur, float target, float ease) {
+    cur = wrap01(cur);
+    target = wrap01(target);
+
+    float delta = target - cur;
+    if (delta > 0.5f)  delta -= 1.0f;
+    if (delta < -0.5f) delta += 1.0f;
+
+    cur = cur + delta * ease;
+    return wrap01(cur);
+}
+
+static float breathe_wave(float phase01) {
+    phase01 = wrap01(phase01);
+    const float PI = 3.14159265358979323846f;
+    return 0.5f * (1.0f + cosf(2.0f * PI * phase01));
+}
+
+static void hue_to_rgb_full(float h01, int *out_r, int *out_g, int *out_b) {
+    h01 = wrap01(h01);
+
+    float hh = h01 * 6.0f;
+    float x = 1.0f - fabsf(fmodf(hh, 2.0f) - 1.0f);
+
+    float r = 0.0f, g = 0.0f, b = 0.0f;
+    if      (hh < 1.0f) { r = 1.0f; g = x;    b = 0.0f; }
+    else if (hh < 2.0f) { r = x;    g = 1.0f; b = 0.0f; }
+    else if (hh < 3.0f) { r = 0.0f; g = 1.0f; b = x;    }
+    else if (hh < 4.0f) { r = 0.0f; g = x;    b = 1.0f; }
+    else if (hh < 5.0f) { r = x;    g = 0.0f; b = 1.0f; }
+    else                { r = 1.0f; g = 0.0f; b = x;    }
+
+    *out_r = clamp255((int)(r * 255.0f + 0.5f));
+    *out_g = clamp255((int)(g * 255.0f + 0.5f));
+    *out_b = clamp255((int)(b * 255.0f + 0.5f));
+}
+
+static void bright_rgb_edge_cycle(float t01, int *out_r, int *out_g, int *out_b) {
+    t01 = wrap01(t01);
+
+    float scaled = t01 * 6.0f;
+    int seg = (int)floorf(scaled);
+    float u = scaled - (float)seg;
+
+    int up = (int)(u * 255.0f + 0.5f);
+    int dn = 255 - up;
+
+    int r = 0, g = 0, b = 0;
+    switch (seg) {
+        case 0: r = 255; g = up;  b = 0;   break;
+        case 1: r = dn;  g = 255; b = 0;   break;
+        case 2: r = 0;   g = 255; b = up;  break;
+        case 3: r = 0;   g = dn;  b = 255; break;
+        case 4: r = up;  g = 0;   b = 255; break;
+        default:
+        case 5: r = 255; g = 0;   b = dn;  break;
     }
-    *cl_r = Lr; *cl_g = Lg; *cl_b = Lb;
-    *cr_r = Rr; *cr_g = Rg; *cr_b = Rb;
+
+    *out_r = r;
+    *out_g = g;
+    *out_b = b;
 }
 
-/* Fade-out */
-static void aw_fadeout_black(int cur_r, int cur_g, int cur_b) {
-    int steps = 30;
-    int v0 = (cur_r + cur_g + cur_b) / 3;
-    for (int s = 1; s <= steps; s++) {
-        int v = v0 + ((0 - v0) * s + steps / 2) / steps;
-        joy_push_color(v, v, v);
-        usleep((1000000 / 3) / steps);
+static int speed_to_ms_exp(int speed_0_255, int min_ms, int max_ms) {
+    int s = clampi(speed_0_255, 0, 255);
+    float t = (float)s / 255.0f;
+    if (min_ms < 1) min_ms = 1;
+    if (max_ms < min_ms) max_ms = min_ms;
+    float ratio = (float)min_ms / (float)max_ms;
+    float msf = (float)max_ms * powf(ratio, t);
+    int ms = (int)(msf + 0.5f);
+    return clampi(ms, min_ms, max_ms);
+}
+
+/* ---------------- Effect state + renderer ---------------- */
+
+typedef struct {
+    int active_effect;       // 1..5, else 0
+    long long start_ns;      // time base for effect
+    float curTL[8], tgtTL[8];
+    float curTR[8], tgtTR[8];
+    float twinkle_ease;
+} effect_state_t;
+
+static void effect_reset(effect_state_t *st, int effect_value, long long now_ns) {
+    if (!st) return;
+    st->active_effect = effect_value;
+    st->start_ns = now_ns;
+    st->twinkle_ease = 0.12f;
+
+    for (int i = 0; i < 8; i++) {
+        float vL = rnd_f01();
+        float vR = rnd_f01();
+        st->curTL[i] = st->tgtTL[i] = vL;
+        st->curTR[i] = st->tgtTR[i] = vR;
     }
-    write_int_node(fd_switch, 0);
 }
 
-/* Apply effect 1–5 config */
-static void apply_hw_effect_config(int mode,
-                                   int level,
-                                   int speed,
-                                   int main_r, int main_g, int main_b,
-                                   int follow_r, int follow_g, int follow_b) {
-    apply_calibration(&main_r, &main_g, &main_b);
-    apply_calibration(&follow_r, &follow_g, &follow_b);
+static void effect_render_frame(int effect_value,
+                                effect_state_t *st,
+                                long long now_ns,
+                                int speed_0_255,
+                                int level_1_100,
+                                int main_r, int main_g, int main_b,
+                                int follow_r, int follow_g, int follow_b,
+                                uint8_t out_left[24],
+                                uint8_t out_right[24]) {
+    memset(out_left,  0, 24);
+    memset(out_right, 0, 24);
 
-    if (main_r < 0) main_r = 0; if (main_r > 255) main_r = 255;
-    if (main_g < 0) main_g = 0; if (main_g > 255) main_g = 255;
-    if (main_b < 0) main_b = 0; if (main_b > 255) main_b = 255;
+    if (!st || st->active_effect != effect_value) {
+        effect_reset(st, effect_value, now_ns);
+    }
 
-    if (follow_r < 0) follow_r = 0; if (follow_r > 255) follow_r = 255;
-    if (follow_g < 0) follow_g = 0; if (follow_g > 255) follow_g = 255;
-    if (follow_b < 0) follow_b = 0; if (follow_b > 255) follow_b = 255;
+    long long elapsed_ns = now_ns - st->start_ns;
+    if (elapsed_ns < 0) elapsed_ns = 0;
 
-    if (level < 0) level = 0;
-    if (level > 100) level = 100;
-    if (speed < 0) speed = 0;
-    if (speed > 255) speed = 255;
+    const long long MS = 1000000LL;
 
-    write_int_node(fd_mode,   mode);
-    write_int_node(fd_level,  level);
-    write_int_node(fd_speed,  speed);
-    write_int_node(fd_switch, 1);
+    if (effect_value == 1) {
+        int cycle_ms = speed_to_ms_exp(speed_0_255, 1200, 9000);
+        long long cyc_ns = (long long)cycle_ms * MS;
+        float t = (cyc_ns > 0) ? (float)(elapsed_ns % cyc_ns) / (float)cyc_ns : 0.0f;
 
-    write_int_node(fd_cr, main_r);
-    write_int_node(fd_cg, main_g);
-    write_int_node(fd_cb, main_b);
-    write_int_node(fd_led_set, 1);
+        for (int idx = 0; idx < 8; idx++) {
+            float h = t + ((float)idx / 8.0f);
+            int r, g, b;
+            hue_to_rgb_full(h, &r, &g, &b);
 
-    if (fd_r2 >= 0) write_int_node(fd_r2, main_r);
-    if (fd_g2 >= 0) write_int_node(fd_g2, main_g);
-    if (fd_b2 >= 0) write_int_node(fd_b2, main_b);
+            apply_calibration(&r, &g, &b);
+            scale_level(&r, &g, &b, level_1_100);
 
-    if (fd_r1 >= 0) write_int_node(fd_r1, follow_r);
-    if (fd_g1 >= 0) write_int_node(fd_g1, follow_g);
-    if (fd_b1 >= 0) write_int_node(fd_b1, follow_b);
+            set_pixel(out_left,  idx, r, g, b);
+            set_pixel(out_right, idx, r, g, b);
+        }
+        return;
+    }
+
+    if (effect_value == 2) {
+        int cycle_ms = speed_to_ms_exp(speed_0_255, 1400, 12000);
+        long long cyc_ns = (long long)cycle_ms * MS;
+        float t = (cyc_ns > 0) ? (float)(elapsed_ns % cyc_ns) / (float)cyc_ns : 0.0f;
+
+        int r, g, b;
+        bright_rgb_edge_cycle(t, &r, &g, &b);
+
+        apply_calibration(&r, &g, &b);
+        scale_level(&r, &g, &b, level_1_100);
+
+        fill_solid(out_left,  r, g, b);
+        fill_solid(out_right, r, g, b);
+        return;
+    }
+
+    if (effect_value == 3) {
+        int rate = (speed_0_255 * 100 + 127) / 255; // 0..100
+        rate = clampi(rate, 0, 100);
+        if (rate == 0) rate = 5;
+
+        for (int p = 0; p < 8; p++) {
+            if ((rand() % 100) < rate) st->tgtTL[p] = rnd_f01();
+            if ((rand() % 100) < rate) st->tgtTR[p] = rnd_f01();
+
+            st->curTL[p] = approach_circular(st->curTL[p], st->tgtTL[p], st->twinkle_ease);
+            st->curTR[p] = approach_circular(st->curTR[p], st->tgtTR[p], st->twinkle_ease);
+
+            int rL, gL, bL;
+            int rR, gR, bR;
+            bright_rgb_edge_cycle(st->curTL[p], &rL, &gL, &bL);
+            bright_rgb_edge_cycle(st->curTR[p], &rR, &gR, &bR);
+
+            apply_calibration(&rL, &gL, &bL);
+            apply_calibration(&rR, &gR, &bR);
+
+            scale_level(&rL, &gL, &bL, level_1_100);
+            scale_level(&rR, &gR, &bR, level_1_100);
+
+            set_pixel(out_left,  p, rL, gL, bL);
+            set_pixel(out_right, p, rR, gR, bR);
+        }
+        return;
+    }
+
+    if (effect_value == 4) {
+        int period_ms = speed_to_ms_exp(speed_0_255, 900, 7000);
+        long long per_ns = (long long)period_ms * MS;
+        float phase = (per_ns > 0) ? (float)(elapsed_ns % per_ns) / (float)per_ns : 0.0f;
+        float w = breathe_wave(phase);
+
+        int r = clamp255((int)((float)main_r * w + 0.5f));
+        int g = clamp255((int)((float)main_g * w + 0.5f));
+        int b = clamp255((int)((float)main_b * w + 0.5f));
+
+        apply_calibration(&r, &g, &b);
+        scale_level(&r, &g, &b, level_1_100);
+
+        fill_solid(out_left,  r, g, b);
+        fill_solid(out_right, r, g, b);
+        return;
+    }
+
+    // 5 = chase
+    {
+        int cycle_ms = speed_to_ms_exp(speed_0_255, 700, 8000);
+        long long cyc_ns = (long long)cycle_ms * MS;
+
+        int pos = 0;
+        if (cyc_ns > 0) {
+            long long step_ns = cyc_ns / 8;
+            if (step_ns < 1) step_ns = 1;
+            pos = (int)((elapsed_ns / step_ns) % 8);
+        }
+
+        float base_dim = 0.35f;
+        int br = clamp255((int)((float)main_r * base_dim + 0.5f));
+        int bg = clamp255((int)((float)main_g * base_dim + 0.5f));
+        int bb = clamp255((int)((float)main_b * base_dim + 0.5f));
+
+        for (int i = 0; i < 8; i++) {
+            int r = br, g = bg, b = bb;
+            if (i == pos) {
+                r = follow_r; g = follow_g; b = follow_b;
+            }
+
+            apply_calibration(&r, &g, &b);
+            scale_level(&r, &g, &b, level_1_100);
+
+            set_pixel(out_left,  i, r, g, b);
+            set_pixel(out_right, i, r, g, b);
+        }
+    }
 }
 
-/* Reset from effect 1–5 back to mode=1/speed=0; led_level handled separately */
-static void reset_to_normal_mode(void) {
-    write_int_node(fd_mode,   1);
-    write_int_node(fd_speed,  0);
-    write_int_node(fd_switch, 1);
+/* ---------------- Cache reset helpers ---------------- */
+
+static void reset_color_caches(void) {
+    last_r = last_g = last_b = -1;
+    last_l_r = last_l_g = last_l_b = -1;
+    last_rr  = last_rg  = last_rb  = -1;
 }
 
-/* ---------- Signals ---------- */
+/* ---------------- Signals ---------------- */
+
 static volatile sig_atomic_t g_run = 1;
-static void on_sig(int sig) { (void)sig; g_run = 0; }
+static void on_sig(int sig) {
+    (void)sig;
+    g_run = 0;
+}
+
+/* ---------------- Main ---------------- */
 
 int main(int argc, char **argv) {
+    srand((unsigned)time(NULL) ^ (unsigned)getpid());
+
     bool want_rt = false;
     int argi = 1;
 
+    // Override unified source property
     if (argi < argc && argv[argi] && argv[argi][0] && argv[argi][0] != '-') {
         g_prop = argv[argi];
         argi++;
     }
+
+    // Override non-effect polling FPS
     if (argi < argc && argv[argi] && argv[argi][0] && argv[argi][0] != '-') {
         int fps = atoi(argv[argi]);
         if (fps > 0 && fps <= 240) g_fps = fps;
         argi++;
     }
+
+    // Flags
     for (int i = argi; i < argc; ++i) {
         const char *a = argv[i];
         if (!a || !*a) continue;
+
         if (strcmp(a, "--rt") == 0) {
             want_rt = true;
         } else if (strcmp(a, "--enable-each") == 0) {
-            g_enable_each = true;
+            g_enable_each = true; // ignored
+        } else if (strcmp(a, "--grb") == 0) {
+            g_order = ORDER_GRB;
+        } else if (strcmp(a, "--rgb") == 0) {
+            g_order = ORDER_RGB;
+        } else if (strncmp(a, "--maxb=", 7) == 0) {
+            g_maxb = clamp255(atoi(a + 7));
         } else if (strncmp(a, "--gain-r=", 9) == 0) {
             g_gain_r = parse_float(a + 9, g_gain_r);
         } else if (strncmp(a, "--gain-g=", 9) == 0) {
@@ -626,22 +1056,30 @@ int main(int argc, char **argv) {
             g_y_wg = parse_float(a + 10, g_y_wg);
         }
     }
-    if (g_fps <= 0) g_fps = DEFAULT_FPS;
+
+    if (g_fps <= 0) g_fps = 120;
 
     if (want_rt) {
         struct sched_param sp;
         memset(&sp, 0, sizeof(sp));
         sp.sched_priority = 2;
-        sched_setscheduler(0, SCHED_FIFO, &sp);
-#ifdef __linux__
+        (void)sched_setscheduler(0, SCHED_FIFO, &sp);
+
         cpu_set_t set;
         CPU_ZERO(&set);
         CPU_SET(0, &set);
-        sched_setaffinity(0, sizeof(set), &set);
-#endif
+        (void)sched_setaffinity(0, sizeof(set), &set);
     }
 
-    if (aw_fast_init() != 0) return 1;
+    if (wait_for_path(RZ_LED_DEV, 10000) != 0) {
+        fprintf(stderr, "ERROR: Missing device node: %s\n", RZ_LED_DEV);
+        return 1;
+    }
+
+    if (ensure_led_fd() != 0) {
+        fprintf(stderr, "ERROR: open(%s) failed: %s\n", RZ_LED_DEV, strerror(errno));
+        return 1;
+    }
 
     struct sigaction sa;
     memset(&sa, 0, sizeof(sa));
@@ -649,291 +1087,224 @@ int main(int argc, char **argv) {
     sigaction(SIGINT, &sa, NULL);
     sigaction(SIGTERM, &sa, NULL);
 
-    /* Caches/state */
-    int last_unified_r=-1, last_unified_g=-1, last_unified_b=-1;
-    int cur_unified_r=0,  cur_unified_g=0,  cur_unified_b=0;
-
-    int last_l_r=-1, last_l_g=-1, last_l_b=-1;
-    int last_r_r=-1, last_r_g=-1, last_r_b=-1;
-    int cur_l_r=0,   cur_l_g=0,   cur_l_b=0;
-    int cur_r_r=0,   cur_r_g=0,   cur_r_b=0;
-
-    int last_split_mode  = -1; /* -1 unknown, 0 unified, 1 split */
-    int last_effect_none = -1;
-
-    int last_effect_value     = 0;   /* 0 => not in 1–5, otherwise 1–5 */
-    int last_led_mode         = 1;
-    int last_led_level_effect = 100;
-    int last_led_speed        = 5;
-    int last_main_r           = -1;
-    int last_main_g           = -1;
-    int last_main_b           = -1;
-    int last_follow_r         = -1;
-    int last_follow_g         = -1;
-    int last_follow_b         = -1;
-
-    int last_led_level_normal = 100; /* non 1–5 modes */
     bool last_screen_on = is_screen_on();
 
-    const int  steps    = FADE_STEPS;
-    const int  step_us  = (1000000 / g_fps) / steps;
-    const long frame_ns = (g_fps > 0) ? (1000000000L / g_fps) : 16666666L;
+    effect_state_t eff;
+    memset(&eff, 0, sizeof(eff));
+    eff.active_effect = 0;
 
-    struct timespec now;
-    clock_gettime(CLOCK_MONOTONIC, &now);
-    long long deadline_ns =
-        (long long)now.tv_sec * 1000000000LL + now.tv_nsec + frame_ns;
+    // Current unified output color (used as fade start in follow mode)
+    int cur_u_r = 0, cur_u_g = 0, cur_u_b = 0;
+
+    // Initial apply
+    effect_sel_t sel0 = read_effect_sel();
+    bool split0 = (sel0.effect_is_none && read_split_enabled());
+    run_mode_t mode0 = (sel0.effect_value >= 1 && sel0.effect_value <= 5) ? MODE_EFFECT :
+                       (split0 ? MODE_SPLIT : MODE_UNIFIED);
+    bool follow0 = (mode0 == MODE_UNIFIED) ? sel0.effect_is_follow : false;
+
+    last_mode = (run_mode_t)-1;
+    last_effect_value = 0;
+    last_follow_mode = false;
+    reset_color_caches();
+
+    if (last_screen_on) {
+        if (mode0 == MODE_EFFECT) {
+            effect_reset(&eff, sel0.effect_value, mono_ns());
+
+            int speed = get_effect_speed();
+            int level = get_effect_led_level();
+
+            int main_r = 0, main_g = 0, main_b = 0;
+            (void)read_prop_hex_rgb(g_prop, &main_r, &main_g, &main_b, "#000000");
+
+            int fol_r = 255, fol_g = 255, fol_b = 255;
+            (void)read_prop_hex_rgb(g_prop_follow, &fol_r, &fol_g, &fol_b, "#FFFFFF");
+
+            uint8_t L[24], R[24];
+            effect_render_frame(sel0.effect_value, &eff, mono_ns(), speed, level,
+                                main_r, main_g, main_b,
+                                fol_r, fol_g, fol_b,
+                                L, R);
+            (void)send_frames_reopen(L, R);
+        } else if (mode0 == MODE_SPLIT) {
+            int Lr = 0, Lg = 0, Lb = 0;
+            int Rr = 0, Rg = 0, Rb = 0;
+            read_split_static_colors(&Lr, &Lg, &Lb, &Rr, &Rg, &Rb);
+
+            if (push_solid_split(Lr, Lg, Lb, Rr, Rg, Rb) == 0) {
+                last_l_r = Lr; last_l_g = Lg; last_l_b = Lb;
+                last_rr  = Rr; last_rg  = Rg; last_rb  = Rb;
+                cur_u_r = (Lr + Rr) / 2;
+                cur_u_g = (Lg + Rg) / 2;
+                cur_u_b = (Lb + Rb) / 2;
+            }
+        } else {
+            int r = 0, g = 0, b = 0;
+            if (follow0) {
+                // Follow mode: sampler pre-scales rgb_hex.
+                (void)read_prop_hex_rgb(g_prop, &r, &g, &b, "#000000");
+            } else {
+                read_unified_static_color(&r, &g, &b);
+            }
+
+            if (follow0) {
+                int step_us = ((1000000 / g_fps) / FADE_STEPS);
+                fade_both(&cur_u_r, &cur_u_g, &cur_u_b, r, g, b, FADE_STEPS, step_us);
+            } else {
+                if (push_solid_both(r, g, b) == 0) {
+                    cur_u_r = r; cur_u_g = g; cur_u_b = b;
+                }
+            }
+            last_r = r; last_g = g; last_b = b;
+        }
+    } else {
+        (void)push_off();
+    }
+
+    // Pacing: effects fixed 60 FPS, others use g_fps
+    int active_fps = (mode0 == MODE_EFFECT) ? 60 : g_fps;
+    long frame_ns = (active_fps > 0) ? (1000000000L / active_fps) : 16666666L;
+    long long deadline_ns = mono_ns() + frame_ns;
 
     while (g_run) {
         bool screen_on = is_screen_on();
-        bool just_left_hw_effect = false;
-
-        char ef[PROP_VALUE_MAX] = {0};
-        int eff_len = __system_property_get(g_effect_prop, ef);
-        bool effect_is_none = (eff_len > 0 && is_effect_none(ef));
-        int effect_value = -1;
-        if (!effect_is_none && eff_len > 0) {
-            char *end = NULL;
-            long v = strtol(ef, &end, 10);
-            if (end != ef && *end == '\0') {
-                effect_value = (int)v;
-            }
-        }
-        bool hw_effect = (effect_value >= 1 && effect_value <= 5);
-
-        char spv[PROP_VALUE_MAX] = {0};
-        int split = (__system_property_get(g_split_prop, spv) > 0 && spv[0]=='1');
-
-        bool need_effect_reinit = false;
-
-        if (!last_screen_on && screen_on) {
-            if (hw_effect) {
-                need_effect_reinit = true;
-            } else {
-                last_unified_r = last_unified_g = last_unified_b = -1;
-                last_l_r = last_l_g = last_l_b = -1;
-                last_r_r = last_r_g = last_r_b = -1;
-            }
-        }
-        last_screen_on = screen_on;
+        long long now_ns = mono_ns();
 
         if (!screen_on) {
-            clock_gettime(CLOCK_MONOTONIC, &now);
-            long long now_ns =
-                (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
+            if (last_screen_on) {
+                (void)push_off();
+                reset_color_caches();
+                eff.active_effect = 0;
+                last_mode = (run_mode_t)-1;
+                last_effect_value = 0;
+                last_follow_mode = false;
+            }
+            last_screen_on = false;
+
             if (now_ns < deadline_ns) {
                 struct timespec ts;
-                ts.tv_sec  = (time_t)(deadline_ns / 1000000000LL);
+                ts.tv_sec = (time_t)(deadline_ns / 1000000000LL);
                 ts.tv_nsec = (long)(deadline_ns % 1000000000LL);
-                while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {
-                }
+                while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) { }
             }
             deadline_ns += frame_ns;
             continue;
         }
 
-        if (hw_effect) {
-            int effect_mode = effect_value + 1; /* 1->2, 2->3, 3->4, 4->5, 5->6 */
+        if (!last_screen_on && screen_on) {
+            // Force a refresh on wake
+            reset_color_caches();
+            eff.active_effect = 0;
+            last_mode = (run_mode_t)-1;
+            last_effect_value = 0;
+            last_follow_mode = false;
+        }
+        last_screen_on = true;
 
-            char val[PROP_VALUE_MAX] = {0};
-            int n = __system_property_get(g_prop, val);
-            if (n <= 0) {
-                strncpy(val, "#000000", sizeof(val)-1);
-                val[sizeof(val)-1] = '\0';
+        effect_sel_t sel = read_effect_sel();
+
+        // Split is supported for static "none" only.
+        bool split = (sel.effect_is_none && read_split_enabled());
+
+        run_mode_t mode =
+            (sel.effect_value >= 1 && sel.effect_value <= 5) ? MODE_EFFECT :
+            (split ? MODE_SPLIT : MODE_UNIFIED);
+
+        bool follow_mode = (mode == MODE_UNIFIED) ? sel.effect_is_follow : false;
+
+        int want_fps = (mode == MODE_EFFECT) ? 60 : g_fps;
+        if (want_fps != active_fps) {
+            active_fps = want_fps;
+            frame_ns = (active_fps > 0) ? (1000000000L / active_fps) : 16666666L;
+            deadline_ns = now_ns + frame_ns;
+        }
+
+        if (mode != last_mode ||
+            (mode == MODE_EFFECT && sel.effect_value != last_effect_value) ||
+            (mode == MODE_UNIFIED && follow_mode != last_follow_mode)) {
+
+            // Clear "last" caches so the new mode forces an update,
+            // but keep cur_u_* so follow mode can fade from the previous visible color.
+            reset_color_caches();
+
+            if (mode == MODE_EFFECT) {
+                effect_reset(&eff, sel.effect_value, now_ns);
+            } else {
+                eff.active_effect = 0;
             }
-            int main_r = 0, main_g = 0, main_b = 0;
-            if (!parse_hex_rgb(val, &main_r, &main_g, &main_b)) {
-                main_r = main_g = main_b = 0;
-            }
 
-            int follow_r = 255, follow_g = 255, follow_b = 255;
-            (void)read_prop_hex_rgb(g_prop_follow,
-                                    &follow_r, &follow_g, &follow_b,
-                                    "#FFFFFF");
+            last_mode = mode;
+            last_effect_value = (mode == MODE_EFFECT) ? sel.effect_value : 0;
+            last_follow_mode = follow_mode;
+        }
 
-            int level = get_effect_led_level();
+        if (mode == MODE_EFFECT) {
             int speed = get_effect_speed();
+            int level = get_effect_led_level();
 
-            if (need_effect_reinit ||
-                effect_value          != last_effect_value     ||
-                effect_mode           != last_led_mode         ||
-                level                 != last_led_level_effect ||
-                speed                 != last_led_speed        ||
-                main_r                != last_main_r           ||
-                main_g                != last_main_g           ||
-                main_b                != last_main_b           ||
-                follow_r              != last_follow_r         ||
-                follow_g              != last_follow_g         ||
-                follow_b              != last_follow_b) {
+            int main_r = 0, main_g = 0, main_b = 0;
+            (void)read_prop_hex_rgb(g_prop, &main_r, &main_g, &main_b, "#000000");
 
-                apply_hw_effect_config(effect_mode,
-                                       level,
-                                       speed,
-                                       main_r, main_g, main_b,
-                                       follow_r, follow_g, follow_b);
+            int fol_r = 255, fol_g = 255, fol_b = 255;
+            (void)read_prop_hex_rgb(g_prop_follow, &fol_r, &fol_g, &fol_b, "#FFFFFF");
 
-                last_led_mode         = effect_mode;
-                last_led_level_effect = level;
-                last_led_speed        = speed;
-                last_main_r           = main_r;
-                last_main_g           = main_g;
-                last_main_b           = main_b;
-                last_follow_r         = follow_r;
-                last_follow_g         = follow_g;
-                last_follow_b         = follow_b;
-                last_effect_value     = effect_value;
+            uint8_t L[24], R[24];
+            effect_render_frame(sel.effect_value, &eff, now_ns, speed, level,
+                                main_r, main_g, main_b,
+                                fol_r, fol_g, fol_b,
+                                L, R);
+            (void)send_frames_reopen(L, R);
+        } else if (mode == MODE_SPLIT) {
+            int Lr = 0, Lg = 0, Lb = 0;
+            int Rr = 0, Rg = 0, Rb = 0;
+            read_split_static_colors(&Lr, &Lg, &Lb, &Rr, &Rg, &Rb);
+
+            if (Lr != last_l_r || Lg != last_l_g || Lb != last_l_b ||
+                Rr != last_rr  || Rg != last_rg  || Rb != last_rb) {
+
+                if (push_solid_split(Lr, Lg, Lb, Rr, Rg, Rb) == 0) {
+                    last_l_r = Lr; last_l_g = Lg; last_l_b = Lb;
+                    last_rr  = Rr; last_rg  = Rg; last_rb  = Rb;
+
+                    cur_u_r = (Lr + Rr) / 2;
+                    cur_u_g = (Lg + Rg) / 2;
+                    cur_u_b = (Lb + Rb) / 2;
+                }
             }
         } else {
-            /* Leaving 1–5 -> non-1–5 (follow/none/etc.) */
-            if (last_effect_value >= 1 && last_effect_value <= 5) {
-                reset_to_normal_mode();
-                write_int_node(fd_level, 100);      /* force full brightness */
-                last_led_level_normal = 100;
-                last_effect_value     = 0;
-                last_led_mode         = 1;
-                last_led_level_effect = 100;
-                last_led_speed        = 0;
-                last_main_r = last_main_g = last_main_b = -1;
-                last_follow_r = last_follow_g = last_follow_b = -1;
-                just_left_hw_effect   = true;
-            }
-
-            if (effect_is_none != last_effect_none ||
-                split          != last_split_mode) {
-
-                last_effect_none = effect_is_none;
-                last_split_mode  = split ? 1 : 0;
-
-                last_unified_r = last_unified_g = last_unified_b = -1;
-                last_l_r = last_l_g = last_l_b = -1;
-                last_r_r = last_r_g = last_r_b = -1;
-            }
-
-            if (effect_is_none && split) {
-                int Lr=128,Lg=128,Lb=128, Rr=128,Rg=128,Rb=128;
-                char scl[PROP_VALUE_MAX] = {0};
-                bool follow_brightness =
-                    (__system_property_get(g_scale_prop, scl) > 0 && scl[0] == '1');
-
-                if (follow_brightness) {
-                    /* Sampler pre-scales left/right_hex per screen brightness. */
-                    (void)read_prop_hex_rgb(g_left_hex_prop,  &Lr,&Lg,&Lb, "#808080");
-                    (void)read_prop_hex_rgb(g_right_hex_prop, &Rr,&Rg,&Rb, "#808080");
-                } else {
-                    if (!read_prop_hex_rgb(g_left_hex_custom,  &Lr,&Lg,&Lb, NULL)) {
-                        (void)read_prop_hex_rgb(g_left_hex_prop,  &Lr,&Lg,&Lb,  "#808080");
-                    }
-                    if (!read_prop_hex_rgb(g_right_hex_custom, &Rr,&Rg,&Rb, NULL)) {
-                        (void)read_prop_hex_rgb(g_right_hex_prop, &Rr,&Rg,&Rb, "#808080");
-                    }
-                    apply_static_rgb_brightness(&Lr, &Lg, &Lb);
-                    apply_static_rgb_brightness(&Rr, &Rg, &Rb);
-                }
-
-                if (Lr != last_l_r || Lg != last_l_g || Lb != last_l_b ||
-                    Rr != last_r_r || Rg != last_r_g || Rb != last_r_b) {
-
-                    aw_fade_split(&cur_l_r,&cur_l_g,&cur_l_b,
-                                  &cur_r_r,&cur_r_g,&cur_r_b,
-                                  Lr,Lg,Lb, Rr,Rg,Rb,
-                                  steps, step_us);
-
-                    last_l_r=Lr; last_l_g=Lg; last_l_b=Lb;
-                    last_r_r=Rr; last_r_g=Rg; last_r_b=Rb;
-
-                    int avg_r = (Lr + Rr) / 2;
-                    int avg_g = (Lg + Rg) / 2;
-                    int avg_b = (Lb + Rb) / 2;
-                    cur_unified_r = last_unified_r = avg_r;
-                    cur_unified_g = last_unified_g = avg_g;
-                    cur_unified_b = last_unified_b = avg_b;
-                }
+            // MODE_UNIFIED (static unified, follow unified, and unknown strings)
+            int r = 0, g = 0, b = 0;
+            if (follow_mode) {
+                (void)read_prop_hex_rgb(g_prop, &r, &g, &b, "#000000");
             } else {
-                int r=128,g=128,b=128;
-                if (effect_is_none) {
-                    /* In Follow Screen Brightness mode the GammaRgbSampler
-                     * already writes the brightness-scaled value into rgb_hex;
-                     * reading rgb_hex_custom and scaling here would race the
-                     * sampler and cause flicker. Defer to rgb_hex in that
-                     * mode. In manual LED-brightness mode we read the unscaled
-                     * custom hex and scale ourselves (mode=1 ignores led_level).
-                     */
-                    char scl[PROP_VALUE_MAX] = {0};
-                    bool follow_brightness =
-                        (__system_property_get(g_scale_prop, scl) > 0 && scl[0] == '1');
-                    if (follow_brightness) {
-                        (void)read_prop_hex_rgb(g_prop, &r, &g, &b, "#808080");
-                    } else {
-                        if (!read_prop_hex_rgb(g_prop_custom, &r, &g, &b, NULL)) {
-                            (void)read_prop_hex_rgb(g_prop, &r, &g, &b, "#808080");
-                        }
-                        apply_static_rgb_brightness(&r, &g, &b);
-                    }
+                read_unified_static_color(&r, &g, &b);
+            }
+
+            if (r != last_r || g != last_g || b != last_b) {
+                if (follow_mode) {
+                    int step_us = ((1000000 / active_fps) / FADE_STEPS);
+                    fade_both(&cur_u_r, &cur_u_g, &cur_u_b, r, g, b, FADE_STEPS, step_us);
                 } else {
-                    /* Screen RGB (follow): sampler already pre-scales rgb_hex. */
-                    (void)read_prop_hex_rgb(g_prop, &r, &g, &b, "#808080");
-                }
-
-                /* led_level for non-1–5 effects:
-                 *   #000000  => 0
-                 *   otherwise => 100 (mode=1 ignores led_level anyway; for
-                 *                     follow, sampler owns brightness)
-                 * Skip on the first frame after leaving 1–5 so the explicit
-                 * led_level=100 from the transition block always wins.
-                 */
-                if (!just_left_hw_effect) {
-                    int desired_level = (r == 0 && g == 0 && b == 0) ? 0 : 100;
-                    if (desired_level != last_led_level_normal) {
-                        write_int_node(fd_level, desired_level);
-                        last_led_level_normal = desired_level;
+                    if (push_solid_both(r, g, b) == 0) {
+                        cur_u_r = r; cur_u_g = g; cur_u_b = b;
                     }
                 }
-
-                if (r != last_unified_r || g != last_unified_g || b != last_unified_b) {
-                    aw_fade_both(&cur_unified_r,&cur_unified_g,&cur_unified_b,
-                                 r, g, b, steps, step_us);
-                    last_unified_r = r; last_unified_g = g; last_unified_b = b;
-                }
+                last_r = r; last_g = g; last_b = b;
             }
         }
 
-        clock_gettime(CLOCK_MONOTONIC, &now);
-        long long now_ns =
-            (long long)now.tv_sec * 1000000000LL + now.tv_nsec;
+        now_ns = mono_ns();
         if (now_ns < deadline_ns) {
             struct timespec ts;
-            ts.tv_sec  = (time_t)(deadline_ns / 1000000000LL);
+            ts.tv_sec = (time_t)(deadline_ns / 1000000000LL);
             ts.tv_nsec = (long)(deadline_ns % 1000000000LL);
-            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {
-            }
+            while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) { }
         }
         deadline_ns += frame_ns;
     }
 
-    if (last_effect_value >= 1 && last_effect_value <= 5) {
-        aw_fadeout_black(0, 0, 0);
-    } else if (last_split_mode == 1 && last_effect_none == 1) {
-        int avg = (cur_l_r + cur_l_g + cur_l_b +
-                   cur_r_r + cur_r_g + cur_r_b) / 6;
-        aw_fadeout_black(avg, avg, avg);
-    } else {
-        aw_fadeout_black(cur_unified_r, cur_unified_g, cur_unified_b);
-    }
-
-    if (fd_enable  >=0) close(fd_enable);
-    if (fd_mode    >=0) close(fd_mode);
-    if (fd_level   >=0) close(fd_level);
-    if (fd_speed   >=0) close(fd_speed);
-    if (fd_switch  >=0) close(fd_switch);
-    if (fd_cr      >=0) close(fd_cr);
-    if (fd_cg      >=0) close(fd_cg);
-    if (fd_cb      >=0) close(fd_cb);
-    if (fd_led_set >=0) close(fd_led_set);
-    if (fd_r1      >=0) close(fd_r1);
-    if (fd_g1      >=0) close(fd_g1);
-    if (fd_b1      >=0) close(fd_b1);
-    if (fd_r2      >=0) close(fd_r2);
-    if (fd_g2      >=0) close(fd_g2);
-    if (fd_b2      >=0) close(fd_b2);
+    (void)push_off();
+    close_led_fd();
     return 0;
 }
