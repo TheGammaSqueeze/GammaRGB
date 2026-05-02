@@ -104,8 +104,6 @@
 #define STAGGER_US 1000   /* gap between LEFT and RIGHT writes */
 #define LEDS_PER_RING 8
 
-#define FADE_STEPS 60
-
 static int g_maxb = 255;
 
 /* ---------------- Properties ---------------- */
@@ -741,29 +739,6 @@ static int push_solid_split(int lr, int lg, int lb, int rr, int rg, int rb) {
     return send_frames(left, right);
 }
 
-/* Smooth fade for unified output (used in follow mode) */
-static void fade_both(int *cur_r, int *cur_g, int *cur_b,
-                      int tr, int tg, int tb,
-                      int steps, int us_per_step) {
-    if (!cur_r || !cur_g || !cur_b) return;
-    if (steps < 1) steps = 1;
-    if (us_per_step < 0) us_per_step = 0;
-
-    int sr = *cur_r, sg = *cur_g, sb = *cur_b;
-
-    for (int s = 1; s <= steps; s++) {
-        int nr = sr + ((tr - sr) * s + steps / 2) / steps;
-        int ng = sg + ((tg - sg) * s + steps / 2) / steps;
-        int nb = sb + ((tb - sb) * s + steps / 2) / steps;
-
-        (void)push_solid_both(nr, ng, nb);
-
-        if (us_per_step > 0) usleep((useconds_t)us_per_step);
-    }
-
-    *cur_r = tr; *cur_g = tg; *cur_b = tb;
-}
-
 /* ---------------- Effect math ---------------- */
 
 static float rnd_f01(void) {
@@ -1108,8 +1083,6 @@ int main(int argc, char **argv) {
     memset(&eff, 0, sizeof(eff));
     eff.active_effect = 0;
 
-    int cur_u_r = 0, cur_u_g = 0, cur_u_b = 0;
-
     effect_sel_t sel0 = read_effect_sel();
     bool split0 = (sel0.effect_is_none && read_split_enabled());
     run_mode_t mode0 = (sel0.effect_value >= 1 && sel0.effect_value <= 5) ? MODE_EFFECT :
@@ -1149,9 +1122,6 @@ int main(int argc, char **argv) {
                 fill_solid(last_left_frame,  Lr, Lg, Lb);
                 fill_solid(last_right_frame, Rr, Rg, Rb);
                 last_split_valid = 1;
-                cur_u_r = (Lr + Rr) / 2;
-                cur_u_g = (Lg + Rg) / 2;
-                cur_u_b = (Lb + Rb) / 2;
             }
         } else {
             int r = 0, g = 0, b = 0;
@@ -1161,14 +1131,7 @@ int main(int argc, char **argv) {
                 read_unified_static_color(&r, &g, &b);
             }
 
-            if (follow0) {
-                int step_us = ((1000000 / g_fps) / FADE_STEPS);
-                fade_both(&cur_u_r, &cur_u_g, &cur_u_b, r, g, b, FADE_STEPS, step_us);
-            } else {
-                if (push_solid_both(r, g, b) == 0) {
-                    cur_u_r = r; cur_u_g = g; cur_u_b = b;
-                }
-            }
+            (void)push_solid_both(r, g, b);
             fill_solid(last_unified_frame, r, g, b);
             last_unified_valid = 1;
         }
@@ -1287,9 +1250,6 @@ int main(int argc, char **argv) {
                     memcpy(last_left_frame,  want_left,  sizeof(want_left));
                     memcpy(last_right_frame, want_right, sizeof(want_right));
                     last_split_valid = 1;
-                    cur_u_r = (Lr + Rr) / 2;
-                    cur_u_g = (Lg + Rg) / 2;
-                    cur_u_b = (Lb + Rb) / 2;
                 }
             }
         } else {
@@ -1308,19 +1268,9 @@ int main(int argc, char **argv) {
             if (!last_unified_valid ||
                 memcmp(want_frame, last_unified_frame, sizeof(want_frame)) != 0) {
 
-                if (follow_mode) {
-                    int step_us = ((1000000 / active_fps) / FADE_STEPS);
-                    fade_both(&cur_u_r, &cur_u_g, &cur_u_b, r, g, b, FADE_STEPS, step_us);
+                if (push_solid_both(r, g, b) == 0) {
                     memcpy(last_unified_frame, want_frame, sizeof(want_frame));
                     last_unified_valid = 1;
-                } else {
-                    // push_solid_both re-applies calibration; build the request from
-                    // the unscaled rgb so the calibration path stays the single source.
-                    if (push_solid_both(r, g, b) == 0) {
-                        memcpy(last_unified_frame, want_frame, sizeof(want_frame));
-                        last_unified_valid = 1;
-                        cur_u_r = r; cur_u_g = g; cur_u_b = b;
-                    }
                 }
             }
         }
