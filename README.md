@@ -1,12 +1,12 @@
 # GammaRGB
 
-LED driver daemon for the AYANEO Pocket Air Mini joystick rings, running on
-GammaOS. It watches a small set of Android system properties and drives the
-`/dev/rz_led` character device to render either a solid colour, a split
-(left/right) colour pair, a screen-following colour, or one of five animated
-ring effects.
+LED driver daemon for the Mangmi Air X joystick rings, running on GammaOS.
+It watches a small set of Android system properties and drives the dual
+AW20036 LED matrix chips (one per ring) to render either a solid colour, a
+split (left/right) colour pair, a screen-following colour, or one of five
+animated ring effects.
 
-This repository hosts the `ayaneo_pocketairmini_rgb` branch, which targets
+This repository hosts the `mangmi_airx_rgb` branch, which targets
 `aarch64-linux-android` and is cross-compiled with the Android NDK.
 
 ## Repository layout
@@ -28,8 +28,8 @@ This repository hosts the `ayaneo_pocketairmini_rgb` branch, which targets
   `aarch64-linux-androidXX-clang` wrapper). Default path is
   `/work/android-ndk-r27c`; override with `NDK=...`.
 - GNU Make.
-- A target device running GammaOS on the AYANEO Pocket Air Mini that exposes
-  `/dev/rz_led`.
+- A target device running GammaOS on the Mangmi Air X that exposes
+  `/sys/class/leds/aw20036_led_l` and `/sys/class/leds/aw20036_led_r`.
 
 ## Build
 
@@ -67,20 +67,26 @@ This pushes the binary to `/data/local/tmp/gammargb` and marks it executable.
 
 ## Hardware interface
 
-The Pocket Air Mini exposes its two joystick rings through a single character
-device, `/dev/rz_led`. Each ring has 8 LEDs and is updated by writing a
-24-byte frame (8 LEDs * 3 bytes). Before each frame the daemon issues an
-ioctl to select which ring receives the next write:
+The Mangmi Air X exposes two AW20036 LED matrix chips over I2C, one per
+joystick ring. Each ring has 8 RGB LEDs (LED0..LED7), driven via the
+`tcrgball` sysfs attribute as a single space-separated string of 8
+`FFRRGGBB` tokens (one per LED, leading `FF` is the alpha byte):
 
 ```
-ioctl(fd, 0x40045201, &sel);   // sel = 0 -> RIGHT, sel = 1 -> LEFT
-write(fd, frame, 24);
+echo "FFRRGGBB FFRRGGBB FFRRGGBB FFRRGGBB FFRRGGBB FFRRGGBB FFRRGGBB FFRRGGBB" \
+  > /sys/class/leds/aw20036_led_l/tcrgball
 ```
 
-The stock firmware writes RIGHT first then LEFT on every refresh; `gammargb`
-mirrors that order. Effect modes (1-5) are rendered entirely in user space at
-60 FPS - there is no hardware brightness register on this device, so all
-brightness scaling happens inside the daemon.
+Writing all-zero pixels takes the chip to `state=0` (LEDs fully off); any
+non-zero token brings `state` back to 1 automatically. Effect modes (1-5)
+are rendered entirely in user space at 60 FPS - the AW20036 has no host-
+visible brightness register that the daemon uses, so all brightness scaling
+happens inside the daemon itself.
+
+The init sequence (`trigger=none`, `hwen=1`, `brightness=255`, a small left-
+side register nudge, `allrgbbrightness=0xFFFFFF`, `effect=0x00`) is mirrored
+from the original AirX driver so the chips stay in user-controlled-frame
+mode while `gammargb` is running.
 
 ## Runtime
 
@@ -108,10 +114,10 @@ static / follow modes; effects always render at 60 Hz):
 
 The LED brightness slider (`led_brightness`, 0-255) and the *Follow Screen
 Brightness* toggle (`scale_with_brightness`) apply across every effect mode.
-Because `/dev/rz_led` has no hardware brightness register, the daemon always
-applies the slider itself; the only difference between paths is whether the
-scaling happens in `scale_level` (effects) or `apply_static_rgb_brightness`
-(static / split):
+Because the AW20036 has no host-controlled brightness register that this
+daemon uses, the daemon always applies the slider itself; the only
+difference between paths is whether the scaling happens in `scale_level`
+(effects) or `apply_static_rgb_brightness` (static / split):
 
 - **Effects 1-5** render frames in user space at 60 FPS. Each pixel is run
   through `scale_level(level_1_100)`. When *Follow Screen Brightness* is on,
@@ -131,12 +137,24 @@ scaling happens in `scale_level` (effects) or `apply_static_rgb_brightness`
 - **Screen RGB (`follow`)** defers entirely to the sampler, which already
   applies the active brightness policy to `rgb_hex`.
 
+### Effects
+
+Five animated ring effects render entirely in user space at 60 FPS:
+
+| Effect | Name    | Description                                                           |
+|--------|---------|-----------------------------------------------------------------------|
+| 1      | swirl   | Rainbow hue spread across the 8 LEDs that rotates around the ring     |
+| 2      | fade    | All LEDs render the same vivid colour cycling through the RGB edges   |
+| 3      | twinkle | Each LED holds its own vivid hue and drifts independently             |
+| 4      | breath  | All LEDs render the main colour, intensity pulses sinusoidally        |
+| 5      | chase   | Dim main-colour base with a follow-colour highlight walking the ring  |
+
 ### CLI
 
 ```
 gammargb [<primary_prop>] [<fps>] \
          [--rt] [--enable-each] \
-         [--grb] [--rgb] [--maxb=N] \
+         [--maxb=N] \
          [--gain-r=F] [--gain-g=F] [--gain-b=F] \
          [--hue-r=F]  [--hue-g=F]  [--hue-b=F] \
          [--c-green=F] [--c-blue=F] \
@@ -149,8 +167,6 @@ gammargb [<primary_prop>] [<fps>] \
 - The second positional argument sets the poll rate in frames per second for
   static / follow modes (1-240, default 30). Effects always render at 60 FPS.
 - `--rt` pins the process to CPU 0 with `SCHED_FIFO` priority 2.
-- `--grb` / `--rgb` selects the wire byte order for `/dev/rz_led` frames
-  (default GRB).
 - `--maxb=N` clamps each channel to at most N (0-255, default 255).
 - The calibration flags tune per-channel gain, hue cross-talk, and how the
   secondary CMY colours (cyan, magenta, yellow) are redistributed to the two
