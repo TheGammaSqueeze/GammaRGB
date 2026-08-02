@@ -44,7 +44,9 @@
 //
 // CLI:
 //   gammargb [prop] [fps] [flags...]
+//   gammargb --off  one-shot: write an all-zero frame to the chain and exit
 // Flags:
+//   --off           blank all LEDs and exit (used by the init led_off service)
 //   --rt            SCHED_FIFO + CPU pinning
 //   --maxb=N        clamp per-channel maximum (0..255)
 //   --enable-each   accepted for compatibility, ignored
@@ -811,10 +813,42 @@ static void on_sig(int sig) {
     g_run = 0;
 }
 
+/* ---------------- One-shot blank ---------------- */
+
+/* gammargb --off
+ * Opens the LEDC chain and writes an all-zero frame, then exits. This is the
+ * only way to actually darken the 14 addressable LEDs: they are driven solely
+ * through /dev/sunxi_ledc_ctrl, so writing 0 to the per-LED /sys/class/leds
+ * brightness nodes does nothing to them. Used by the init "led_off" service
+ * when persist.gammaos.rgb.enable=0.
+ *
+ * init issues "stop gammargb" immediately before "start led_off", so a
+ * previous animator instance may still be alive (and pushing coloured frames)
+ * for a few milliseconds. Push the zero frame repeatedly for ~400ms so the
+ * final blank wins the race once init reaps the animator. */
+static int run_off_mode(void) {
+    if (ledc_init() != 0) return 1;
+    for (int i = 0; i < 16; i++) {
+        (void)push_off();
+        struct timespec ts;
+        ts.tv_sec = 0;
+        ts.tv_nsec = 25 * 1000000L; /* 25ms */
+        nanosleep(&ts, NULL);
+    }
+    (void)push_off();
+    ledc_close();
+    return 0;
+}
+
 /* ---------------- Main ---------------- */
 
 int main(int argc, char **argv) {
     srand((unsigned)time(NULL) ^ (unsigned)getpid());
+
+    for (int i = 1; i < argc; i++) {
+        if (argv[i] && strcmp(argv[i], "--off") == 0)
+            return run_off_mode();
+    }
 
     bool want_rt = false;
     int argi = 1;
