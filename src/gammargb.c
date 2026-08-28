@@ -88,7 +88,8 @@
 #include <sys/system_properties.h> // __system_property_get
 
 /* ---------- singleadc-joypad sysfs base ---------- */
-#define SYSFS_BASE   "/sys/bus/platform/devices/singleadc-joypad"
+/* RG 55G1 (SM4450): the joypad platform device is soc:singleadc_joypad. */
+#define SYSFS_BASE   "/sys/bus/platform/devices/soc:singleadc_joypad"
 
 /* ---------- Timing constants ---------- */
 #define DEFAULT_FPS  12     /* update cadence */
