@@ -1,4 +1,4 @@
-# GammaRGB - Anbernic singleadc-joypad LED driver
+# GammaRGB - TrimUI Brick Pro U (TG4070) MCU LED driver
 # Cross-compiles src/gammargb.c to an aarch64 Android binary using the NDK.
 
 NDK        ?= /work/android-ndk-r27c

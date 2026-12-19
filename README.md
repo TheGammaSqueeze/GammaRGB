@@ -1,12 +1,30 @@
 # GammaRGB
 
-LED driver daemon for Anbernic RG-series handhelds running GammaOS. It watches a
-small set of Android system properties and drives the `singleadc-joypad` sysfs
-interface to render either a solid colour, a split (left/right) colour pair, or
-one of five built-in hardware effect modes.
+LED driver daemon for the TrimUI Brick Pro U (TG4070) running GammaOS. It
+watches the GammaOS `persist.gammaos.rgb.*` properties and drives the 24 LEDs
+of the console (top edge strip, both stick rings, F1/F2, shoulder strip)
+through the controller MCU on `/dev/ttyMCU1`: a solid colour, a split
+(left/right) pair, the screen-follow colour, or one of five effects.
 
-This repository hosts the `anbernic_rgb` branch, which targets
-`aarch64-linux-android` and is cross-compiled with the Android NDK.
+This is the `trimui_brick_pro_u_rgb` branch, cross-compiled for
+`aarch64-linux-android` with the Android NDK. The binary ships in the
+GammaOSCoreVendor `trimui_brick_pro_u` vendor tree as `/vendor/bin/gammargb`.
+
+## Hardware
+
+- Frame to the MCU (115200 8N1): `FE EF EF FE`, `60 00`, then 24 x
+  `FF c1 c2 c3`, then `5A A5 A5 5A` (106 bytes).
+- LEDs 1-8 top strip, 9-12 left stick ring, 13 F1, 14 F2, 15-18 right stick
+  ring (RGB chips); 19-24 shoulder strip R1, R2, two decorative, L2, L1 (GRB
+  chips).
+- Rails in `/sys/class/led_switch/ledswitch`: `LED_POWER_GPIO` (LEDs 1-18),
+  `SUB_FAN_EN` (shoulder strip), `MCU_POWER_GPIO` and `IO_CTRL_EN` (MCU).
+- Output is scaled to `persist.gammaos.rgb.hw_max` (default 110, TrimUI's own
+  limit). `gammargb --off` blanks the LEDs and powers their rails down.
+
+Effects: 1 rainbow (scrolls along the strips, swirls round the stick rings),
+2 fade, 3 twinkle, 4 breath, 5 chase (glides along the strips and round the
+rings).
 
 ## Repository layout
 
@@ -27,8 +45,7 @@ This repository hosts the `anbernic_rgb` branch, which targets
   `aarch64-linux-androidXX-clang` wrapper). Default path is
   `/work/android-ndk-r27c`; override with `NDK=...`.
 - GNU Make.
-- A target device running GammaOS on a supported Anbernic handheld that exposes
-  `/sys/bus/platform/devices/singleadc-joypad/*`.
+- A TrimUI Brick Pro U running GammaOS with the `trimui_brick_pro_u` vendor.
 
 ## Build
 

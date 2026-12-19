@@ -1,22 +1,37 @@
 // gammargb.c
-// TrimUI Brick: Property-driven 14-LED RGB driver via /dev/sunxi_ledc_ctrl
+// TrimUI Brick Pro U (TG4070): Property-driven 24-LED RGB driver via the controller MCU
 //
 // Hardware:
-// - 14 addressable LEDs on an Allwinner LEDC chain (MMIO 0x05018000, PE5)
-// - /dev/sunxi_ledc_ctrl: write(fd, buf, NUM_LEDS) -- count is LEDs, not bytes
-//   Driver reads count*4 bytes from buf (one XRGB word per LED).
-// - GPIO preconditions (PE1/PE2 HIGH for level shifter, PD11 HIGH for chain
-//   power) are handled by DTB regulator nodes at boot. A fallback
-//   sunxi_dump/write path sets them if DTB regulators are absent.
+// - 24 addressable LEDs driven by the controller MCU on /dev/ttyMCU1
+//   (115200 8N1, raw). The same port carries the pad reports the other way;
+//   the input daemon only reads it and this daemon only writes it.
+// - One frame per update, 106 bytes:
+//     FE EF EF FE | 60 00 (u16 LE payload length, 24 * 4) |
+//     24 x (FF c1 c2 c3) | 5A A5 A5 5A
+//   The MCU counts payload bytes, so a short frame shifts the ones after it;
+//   it falls back into step after a few good frames, which is why static
+//   colours are re-sent once a second.
+// - Power rails (/sys/class/led_switch/ledswitch): MCU_POWER_GPIO and
+//   IO_CTRL_EN for the MCU, LED_POWER_GPIO for LEDs 1-18, SUB_FAN_EN for the
+//   shoulder strip (LEDs 19-24; the name is TrimUI's, it is not a fan).
+// - TrimUI's own stack capped the RGB values at 14 (strip) and 40 (rest),
+//   with 110 as its "extreme" limit; persist.gammaos.rgb.hw_max scales the
+//   output to that ceiling (default 110) so 24 LEDs at full white do not
+//   draw over an amp.
 //
-// Chain layout (output_mode=GRB in DTB):
-//   Index 0..7  Centre strip  RGB chips (need R<->G pre-swap to compensate)
-//   Index 8     F2 button     RGB chip
-//   Index 9     F1 button     RGB chip
-//   Index 10    L1 ring       GRB chip (direct, matches wire order)
-//   Index 11    L2 ring       GRB chip
-//   Index 12    R2 ring       GRB chip
-//   Index 13    R1 ring       GRB chip
+// Chain layout (0-based index, front view):
+//   0..7    top edge strip, index 0 at the right end, 7 at the left end (RGB)
+//   8..11   left stick ring, from top-left counter-clockwise (RGB)
+//   12      F1 (RGB)
+//   13      F2 (RGB)
+//   14..17  right stick ring, from top-left counter-clockwise (RGB)
+//   18..23  shoulder strip, one wire R1 -> L1 (GRB chips):
+//           18 R1, 19 R2, 20 decorative (right), 21 decorative (left),
+//           22 L2, 23 L1
+//
+// Effects: rainbow and chase run along the top strip and the shoulder strip
+// (left to right) and around each stick ring; fade, twinkle and breath light
+// every LED.
 //
 // Properties:
 // - persist.gammaos.primary.rgb_hex            (main color, sampler-scaled)
@@ -67,33 +82,43 @@
 #include <string.h>
 #include <sys/system_properties.h>
 #include <sys/types.h>
+#include <termios.h>
+#include <unistd.h>
 #include <time.h>
 #include <unistd.h>
 
 /* ---------------- Hardware constants ---------------- */
 
-#define LEDC_DEVICE       "/dev/sunxi_ledc_ctrl"
-#define DUMP_WRITE_PATH   "/sys/class/sunxi_dump/write"
-#define NUM_LEDS          14
+#define MCU_TTY           "/dev/ttyMCU1"
+#define LEDSWITCH_DIR     "/sys/class/led_switch/ledswitch"
+#define NUM_LEDS          24
+#define FRAME_BYTES       (4 + 2 + NUM_LEDS * 4 + 4)
 
-/* Zone indices */
-#define CENTRE_START  0
-#define CENTRE_END    7
-#define F2_IDX        8
-#define F1_IDX        9
-#define L1_IDX        10
-#define L2_IDX        11
-#define R2_IDX        12
-#define R1_IDX        13
+/* Zones (0-based chain indices) */
+#define STRIP_START   0      /* 8 LEDs, index 0 = right end */
+#define STRIP_COUNT   8
+#define LRING_START   8      /* 4 LEDs, top-left counter-clockwise */
+#define F1_IDX        12
+#define F2_IDX        13
+#define RRING_START   14
+#define RING_COUNT    4
+#define SHOULDER_START 18    /* 6 LEDs, index 18 = R1 ... 23 = L1, GRB chips */
+#define SHOULDER_COUNT 6
 
-/* Left side = centre + F1 + F2 + L1 + L2  (indices 0..11) */
-#define LEFT_COUNT  12
-/* Right side = R2 + R1 (indices 12..13) */
-#define RIGHT_START 12
-#define RIGHT_COUNT 2
+/* Static split: which side each LED belongs to (1 = left, 0 = right) */
+static const uint8_t g_left_side[NUM_LEDS] = {
+    0, 0, 0, 0, 1, 1, 1, 1,      /* strip: right half, left half */
+    1, 1, 1, 1,                  /* left ring */
+    1, 0,                        /* F1 left, F2 right */
+    0, 0, 0, 0,                  /* right ring */
+    0, 0, 0, 1, 1, 1,            /* R1 R2 deco-right | deco-left L2 L1 */
+};
 
-static int g_ledc_fd = -1;
+static int g_tty_fd = -1;
 static int g_maxb = 255;
+static int g_hw_max = 110;
+static const char *g_hw_max_prop = "persist.gammaos.rgb.hw_max";
+static long long g_last_send_ns = 0;
 
 /* ---------------- Properties ---------------- */
 
@@ -133,8 +158,7 @@ static int last_unified_valid = 0;
 static uint8_t last_unified_frame[NUM_LEDS * 3];
 
 static int last_split_valid = 0;
-static uint8_t last_left_frame[LEFT_COUNT * 3];
-static uint8_t last_right_frame[RIGHT_COUNT * 3];
+static uint8_t last_split_frame[NUM_LEDS * 3];
 
 typedef enum {
     MODE_UNIFIED = 0,
@@ -479,65 +503,107 @@ static int get_effect_speed(void) {
     return 20;
 }
 
-/* ---------------- LEDC hardware helpers ---------------- */
+/* ---------------- MCU hardware helpers ---------------- */
 
-static int dump_write(unsigned long addr, unsigned long val) {
-    int fd = open(DUMP_WRITE_PATH, O_WRONLY);
-    if (fd < 0) return -1;
-    char buf[64];
-    int n = snprintf(buf, sizeof(buf), "0x%08lx 0x%08lx\n", addr, val);
-    int rc = write(fd, buf, n);
+static void ledswitch_set(const char *name, int on) {
+    char path[128];
+    snprintf(path, sizeof(path), "%s/%s", LEDSWITCH_DIR, name);
+    int fd = open(path, O_WRONLY | O_CLOEXEC);
+    if (fd < 0) return;
+    (void)!write(fd, on ? "1" : "0", 1);
     close(fd);
-    return rc < 0 ? -1 : 0;
 }
 
-static int gpio_configure(void) {
-    if (dump_write(0x0300B090, 0x77577117) < 0) return -1;
-    if (dump_write(0x0300B0A0, 0x00000006) < 0) return -1;
-    if (dump_write(0x0300B070, 0x00001744) < 0) return -1;
-    if (dump_write(0x0300B07C, 0x007ff800) < 0) return -1;
-    return 0;
+/* MCU and LED rails. Writing 1 to a rail already on is harmless; the input
+ * daemon keeps the MCU rails up too. */
+static void power_rails(int leds_on) {
+    ledswitch_set("IO_CTRL_EN", 1);
+    ledswitch_set("MCU_POWER_GPIO", 1);
+    ledswitch_set("LED_POWER_GPIO", leds_on);
+    ledswitch_set("SUB_FAN_EN", leds_on);
 }
 
-static inline uint32_t encode_pixel(int idx, uint8_t r, uint8_t g, uint8_t b) {
-    int maxb = clamp255(g_maxb);
-    if (r > maxb) r = (uint8_t)maxb;
-    if (g > maxb) g = (uint8_t)maxb;
-    if (b > maxb) b = (uint8_t)maxb;
+static int tty_configure(int fd) {
+    struct termios t;
+    if (tcgetattr(fd, &t) != 0) return -1;
+    cfmakeraw(&t);
+    t.c_cflag &= ~(CSTOPB | PARENB | CRTSCTS);
+    t.c_cflag |= CS8 | CLOCAL | CREAD;
+    t.c_iflag &= ~(IXON | IXOFF | IXANY);
+    cfsetispeed(&t, B115200);
+    cfsetospeed(&t, B115200);
+    return tcsetattr(fd, TCSANOW, &t);
+}
 
-    if (idx >= 0 && idx <= 9)
-        return ((uint32_t)g << 16) | ((uint32_t)r << 8) | b;
-    return ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+static void refresh_hw_max(void) {
+    char v[PROP_VALUE_MAX] = {0};
+    if (__system_property_get(g_hw_max_prop, v) > 0) {
+        int m = atoi(v);
+        if (m >= 1 && m <= 255) { g_hw_max = m; return; }
+    }
+    g_hw_max = 110;
+}
+
+/* Hardware ceiling, scaled (not clipped) so colours keep their hue, then
+ * the optional --maxb clip. */
+static inline uint8_t hw_level(uint8_t v) {
+    int x = ((int)v * g_hw_max + 127) / 255;
+    return (uint8_t)clampi(x, 0, clamp255(g_maxb));
 }
 
 static int send_frame(const uint8_t pixels[NUM_LEDS * 3]) {
-    if (g_ledc_fd < 0) return -1;
+    if (g_tty_fd < 0) return -1;
 
-    uint32_t frame[NUM_LEDS];
+    uint8_t f[FRAME_BYTES];
+    size_t o = 0;
+    f[o++] = 0xFE; f[o++] = 0xEF; f[o++] = 0xEF; f[o++] = 0xFE;
+    f[o++] = (uint8_t)((NUM_LEDS * 4) & 0xFF);
+    f[o++] = (uint8_t)((NUM_LEDS * 4) >> 8);
     for (int i = 0; i < NUM_LEDS; i++) {
-        int base = i * 3;
-        frame[i] = encode_pixel(i,
-                                pixels[base + 0],
-                                pixels[base + 1],
-                                pixels[base + 2]);
+        uint8_t r = hw_level(pixels[i * 3 + 0]);
+        uint8_t g = hw_level(pixels[i * 3 + 1]);
+        uint8_t b = hw_level(pixels[i * 3 + 2]);
+        f[o++] = 0xFF;
+        if (i >= SHOULDER_START) {          /* GRB chips */
+            f[o++] = g; f[o++] = r; f[o++] = b;
+        } else {
+            f[o++] = r; f[o++] = g; f[o++] = b;
+        }
     }
-    ssize_t n = write(g_ledc_fd, frame, NUM_LEDS);
-    return n < 0 ? -1 : 0;
+    f[o++] = 0x5A; f[o++] = 0xA5; f[o++] = 0xA5; f[o++] = 0x5A;
+
+    /* One write() per frame: the tty layer keeps a single write together,
+     * so the frame reaches the MCU unbroken. */
+    size_t done = 0;
+    while (done < o) {
+        ssize_t n = write(g_tty_fd, f + done, o - done);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN) { usleep(1000); continue; }
+            return -1;
+        }
+        done += (size_t)n;
+    }
+    g_last_send_ns = mono_ns();
+    return 0;
 }
 
 static int ledc_init(void) {
-    (void)gpio_configure();
+    power_rails(1);
+    refresh_hw_max();
 
-    g_ledc_fd = open(LEDC_DEVICE, O_WRONLY);
-    if (g_ledc_fd < 0) {
-        fprintf(stderr, "open(%s): %s\n", LEDC_DEVICE, strerror(errno));
+    g_tty_fd = open(MCU_TTY, O_WRONLY | O_NOCTTY | O_CLOEXEC);
+    if (g_tty_fd < 0) {
+        fprintf(stderr, "open(%s): %s\n", MCU_TTY, strerror(errno));
         return -1;
     }
+    if (tty_configure(g_tty_fd) != 0)
+        fprintf(stderr, "tty setup %s: %s\n", MCU_TTY, strerror(errno));
     return 0;
 }
 
 static void ledc_close(void) {
-    if (g_ledc_fd >= 0) { close(g_ledc_fd); g_ledc_fd = -1; }
+    if (g_tty_fd >= 0) { close(g_tty_fd); g_tty_fd = -1; }
 }
 
 /* ---------------- Frame encoding helpers ---------------- */
@@ -548,15 +614,6 @@ static void set_pixel(uint8_t frame[NUM_LEDS * 3], int idx, int r, int g, int b)
     frame[base + 0] = (uint8_t)clamp255(r);
     frame[base + 1] = (uint8_t)clamp255(g);
     frame[base + 2] = (uint8_t)clamp255(b);
-}
-
-static void fill_solid(uint8_t *frame, int count, int r, int g, int b) {
-    for (int i = 0; i < count; i++) {
-        int base = i * 3;
-        frame[base + 0] = (uint8_t)clamp255(r);
-        frame[base + 1] = (uint8_t)clamp255(g);
-        frame[base + 2] = (uint8_t)clamp255(b);
-    }
 }
 
 static void fill_all_solid(uint8_t frame[NUM_LEDS * 3], int r, int g, int b) {
@@ -590,10 +647,10 @@ static int push_solid_split(int lr, int lg, int lb, int rr, int rg, int rb) {
     apply_calibration(&lr, &lg, &lb);
     apply_calibration(&rr, &rg, &rb);
     uint8_t frame[NUM_LEDS * 3];
-    for (int i = 0; i < LEFT_COUNT; i++)
-        set_pixel(frame, i, lr, lg, lb);
-    for (int i = RIGHT_START; i < NUM_LEDS; i++)
-        set_pixel(frame, i, rr, rg, rb);
+    for (int i = 0; i < NUM_LEDS; i++) {
+        if (g_left_side[i]) set_pixel(frame, i, lr, lg, lb);
+        else                set_pixel(frame, i, rr, rg, rb);
+    }
     return send_frame(frame);
 }
 
@@ -671,6 +728,61 @@ static int speed_to_ms_exp(int speed_0_255, int min_ms, int max_ms) {
     return clampi((int)(msf + 0.5f), min_ms, max_ms);
 }
 
+/* ---------------- Layout helpers for the effects ---------------- */
+
+/* Position along a strip, 0..1 in the direction the animations travel
+ * (owner-checked on the console: the top strip runs from index 0 up, the
+ * shoulder strip from L1 to R1). */
+static float strip_x(int idx) {
+    if (idx >= STRIP_START && idx < STRIP_START + STRIP_COUNT)
+        return (float)(idx - STRIP_START) / (float)(STRIP_COUNT - 1);
+    if (idx >= SHOULDER_START && idx < SHOULDER_START + SHOULDER_COUNT)
+        return (float)(SHOULDER_START + SHOULDER_COUNT - 1 - idx) / (float)(SHOULDER_COUNT - 1);
+    if (idx == F1_IDX) return 0.25f;
+    if (idx == F2_IDX) return 0.75f;
+    return 0.0f;
+}
+
+/* Ring slot 0..3 (top-left, counter-clockwise), or -1 for a strip LED. */
+static int ring_slot(int idx) {
+    if (idx >= LRING_START && idx < LRING_START + RING_COUNT) return idx - LRING_START;
+    if (idx >= RRING_START && idx < RRING_START + RING_COUNT) return idx - RRING_START;
+    return -1;
+}
+
+/* Rainbow hue offset: one full hue turn around each ring (swirl), and half a
+ * turn across the console for the strips and buttons (scroll). */
+static float led_rainbow_offset(int idx) {
+    int slot = ring_slot(idx);
+    if (slot >= 0) return (float)slot / (float)RING_COUNT;
+    return 0.5f * strip_x(idx);
+}
+
+/* Chase: how much of the moving highlight (0..1) this LED shows at phase
+ * 0..1. The highlight has a continuous position and lights the LEDs it
+ * passes in proportion to their distance (wrapping at the ends), so it
+ * glides instead of stepping a whole LED at a time. */
+static float chase_weight_at(float here, float pos, int count) {
+    float d = fabsf(here - pos);
+    if (d > (float)count * 0.5f) d = (float)count - d;   /* wrap */
+    float w = 1.0f - d;                                  /* one LED wide */
+    return w > 0.0f ? w : 0.0f;
+}
+
+static float led_chase_weight(int idx, float phase) {
+    int slot = ring_slot(idx);
+    if (slot >= 0)
+        return chase_weight_at((float)slot, phase * RING_COUNT, RING_COUNT);
+    if (idx == F1_IDX || idx == F2_IDX) {
+        /* light up as the strip highlight crosses the middle */
+        float pos = phase * STRIP_COUNT;
+        return chase_weight_at((float)(STRIP_COUNT - 1) * 0.5f, pos, STRIP_COUNT);
+    }
+    int count = (idx >= SHOULDER_START) ? SHOULDER_COUNT : STRIP_COUNT;
+    float here = strip_x(idx) * (float)(count - 1);
+    return chase_weight_at(here, phase * count, count);
+}
+
 /* ---------------- Effect state + renderer ---------------- */
 
 typedef struct {
@@ -714,7 +826,8 @@ static void effect_render_frame(int effect_value,
         float t = (cyc_ns > 0) ? (float)(elapsed_ns % cyc_ns) / (float)cyc_ns : 0.0f;
 
         for (int idx = 0; idx < NUM_LEDS; idx++) {
-            float h = t + ((float)idx / (float)NUM_LEDS);
+            /* strips and buttons scroll left to right, rings swirl */
+            float h = t + led_rainbow_offset(idx);
             int r, g, b;
             hue_to_rgb_full(h, &r, &g, &b);
             apply_calibration(&r, &g, &b);
@@ -774,12 +887,11 @@ static void effect_render_frame(int effect_value,
     {
         int cycle_ms = speed_to_ms_exp(speed_0_255, 700, 8000);
         long long cyc_ns = (long long)cycle_ms * MS;
-        int pos = 0;
-        if (cyc_ns > 0) {
-            long long step_ns = cyc_ns / NUM_LEDS;
-            if (step_ns < 1) step_ns = 1;
-            pos = (int)((elapsed_ns / step_ns) % NUM_LEDS);
-        }
+        /* One highlight per group, all on the same clock: it walks the
+         * top strip and the shoulder strip left to right and goes round
+         * each stick ring; F1/F2 flash as the strip highlight passes the
+         * middle. */
+        float phase = (cyc_ns > 0) ? (float)(elapsed_ns % cyc_ns) / (float)cyc_ns : 0.0f;
 
         float base_dim = 0.35f;
         int br = clamp255((int)((float)main_r * base_dim + 0.5f));
@@ -787,15 +899,26 @@ static void effect_render_frame(int effect_value,
         int bb = clamp255((int)((float)main_b * base_dim + 0.5f));
 
         for (int i = 0; i < NUM_LEDS; i++) {
-            int r = br, g = bg, b = bb;
-            if (i == pos) {
-                r = follow_r; g = follow_g; b = follow_b;
-            }
+            float w = led_chase_weight(i, phase);
+            int r = clamp255((int)((float)br + (float)(follow_r - br) * w + 0.5f));
+            int g = clamp255((int)((float)bg + (float)(follow_g - bg) * w + 0.5f));
+            int b = clamp255((int)((float)bb + (float)(follow_b - bb) * w + 0.5f));
             apply_calibration(&r, &g, &b);
             scale_level(&r, &g, &b, level_1_100);
             set_pixel(out, i, r, g, b);
         }
     }
+}
+
+/* ---------------- Static keep-alive ---------------- */
+
+/* Static colours are re-sent once a second: the MCU may have been power
+ * cycled (sleep) or knocked out of step by a short frame, and one good frame
+ * puts it right. The hardware ceiling property is re-read at the same pace. */
+static bool static_refresh_due(long long now_ns) {
+    if (now_ns - g_last_send_ns < 1000000000LL) return false;
+    refresh_hw_max();
+    return true;
 }
 
 /* ---------------- Cache reset helpers ---------------- */
@@ -816,11 +939,8 @@ static void on_sig(int sig) {
 /* ---------------- One-shot blank ---------------- */
 
 /* gammargb --off
- * Opens the LEDC chain and writes an all-zero frame, then exits. This is the
- * only way to actually darken the 14 addressable LEDs: they are driven solely
- * through /dev/sunxi_ledc_ctrl, so writing 0 to the per-LED /sys/class/leds
- * brightness nodes does nothing to them. Used by the init "led_off" service
- * when persist.gammaos.rgb.enable=0.
+ * Writes an all-zero frame to the MCU, then powers the LED rails down and
+ * exits. Used by the init "led_off" service when persist.gammaos.rgb.enable=0.
  *
  * init issues "stop gammargb" immediately before "start led_off", so a
  * previous animator instance may still be alive (and pushing coloured frames)
@@ -837,6 +957,9 @@ static int run_off_mode(void) {
     }
     (void)push_off();
     ledc_close();
+    /* LEDs dark and unpowered; the MCU rails stay up for the pad. */
+    ledswitch_set("LED_POWER_GPIO", 0);
+    ledswitch_set("SUB_FAN_EN", 0);
     return 0;
 }
 
@@ -1059,22 +1182,20 @@ int main(int argc, char **argv) {
             int Lr = 0, Lg = 0, Lb = 0, Rr = 0, Rg = 0, Rb = 0;
             read_split_static_colors(&Lr, &Lg, &Lb, &Rr, &Rg, &Rb);
 
-            uint8_t want_left[LEFT_COUNT * 3];
-            uint8_t want_right[RIGHT_COUNT * 3];
+            uint8_t want_split[NUM_LEDS * 3];
             int Lr_c = Lr, Lg_c = Lg, Lb_c = Lb;
             int Rr_c = Rr, Rg_c = Rg, Rb_c = Rb;
             apply_calibration(&Lr_c, &Lg_c, &Lb_c);
             apply_calibration(&Rr_c, &Rg_c, &Rb_c);
-            fill_solid(want_left,  LEFT_COUNT,  Lr_c, Lg_c, Lb_c);
-            fill_solid(want_right, RIGHT_COUNT, Rr_c, Rg_c, Rb_c);
+            for (int i = 0; i < NUM_LEDS; i++) {
+                if (g_left_side[i]) set_pixel(want_split, i, Lr_c, Lg_c, Lb_c);
+                else                set_pixel(want_split, i, Rr_c, Rg_c, Rb_c);
+            }
 
-            if (!last_split_valid ||
-                memcmp(want_left,  last_left_frame,  sizeof(want_left))  != 0 ||
-                memcmp(want_right, last_right_frame, sizeof(want_right)) != 0) {
-
+            if (!last_split_valid || static_refresh_due(now_ns) ||
+                memcmp(want_split, last_split_frame, sizeof(want_split)) != 0) {
                 if (push_solid_split(Lr, Lg, Lb, Rr, Rg, Rb) == 0) {
-                    memcpy(last_left_frame,  want_left,  sizeof(want_left));
-                    memcpy(last_right_frame, want_right, sizeof(want_right));
+                    memcpy(last_split_frame, want_split, sizeof(want_split));
                     last_split_valid = 1;
                 }
             }
@@ -1090,7 +1211,7 @@ int main(int argc, char **argv) {
             apply_calibration(&rc, &gc, &bc);
             fill_all_solid(want_frame, rc, gc, bc);
 
-            if (!last_unified_valid ||
+            if (!last_unified_valid || static_refresh_due(now_ns) ||
                 memcmp(want_frame, last_unified_frame, sizeof(want_frame)) != 0) {
                 if (push_solid_both(r, g, b) == 0) {
                     memcpy(last_unified_frame, want_frame, sizeof(want_frame));
