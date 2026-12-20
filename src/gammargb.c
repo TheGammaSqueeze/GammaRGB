@@ -523,6 +523,29 @@ static void power_rails(int leds_on) {
     ledswitch_set("SUB_FAN_EN", leds_on);
 }
 
+static int send_frame(const uint8_t pixels[NUM_LEDS * 3]);
+
+/* Screen off: the LEDs must go dark even if the MCU is out of step (one lost
+ * off frame used to leave them lit for the whole sleep), so send the off frame
+ * for about half a second and then cut the LED rails, which also saves their
+ * idle current. Screen on: rails back up, a moment for the chips to power,
+ * then the normal frames follow. */
+static void leds_sleep(void) {
+    for (int i = 0; i < 8; i++) {
+        uint8_t z[NUM_LEDS * 3];
+        memset(z, 0, sizeof(z));
+        (void)send_frame(z);
+        usleep(60 * 1000);
+    }
+    ledswitch_set("LED_POWER_GPIO", 0);
+    ledswitch_set("SUB_FAN_EN", 0);
+}
+
+static void leds_wake(void) {
+    power_rails(1);
+    usleep(50 * 1000);
+}
+
 static int tty_configure(int fd) {
     struct termios t;
     if (tcgetattr(fd, &t) != 0) return -1;
@@ -910,6 +933,42 @@ static void effect_render_frame(int effect_value,
     }
 }
 
+/* ---------------- Follow glide ---------------- */
+
+/* The screen sampler updates rgb_hex only every so often and jumps to each
+ * new colour, so follow mode eases the LEDs towards the latest colour at
+ * 60 fps instead: exponential approach with time constant FOLLOW_TAU_S
+ * (95 % of the way in about three of them), smooth however rarely or
+ * suddenly the target moves. The first colour after a reset is taken as is. */
+#define FOLLOW_TAU_S 0.12f
+static bool g_glide_valid = false;
+static float g_glide_r, g_glide_g, g_glide_b;
+static long long g_glide_ns = 0;
+
+static void follow_glide_reset(void) {
+    g_glide_valid = false;
+}
+
+static void follow_glide(int *r, int *g, int *b, long long now_ns) {
+    if (!g_glide_valid) {
+        g_glide_r = (float)*r; g_glide_g = (float)*g; g_glide_b = (float)*b;
+        g_glide_ns = now_ns;
+        g_glide_valid = true;
+        return;
+    }
+    float dt = (float)(now_ns - g_glide_ns) / 1e9f;
+    g_glide_ns = now_ns;
+    if (dt < 0.0f) dt = 0.0f;
+    if (dt > 0.5f) dt = 0.5f;               /* after a stall, do not overshoot time */
+    float a = 1.0f - expf(-dt / FOLLOW_TAU_S);
+    g_glide_r += ((float)*r - g_glide_r) * a;
+    g_glide_g += ((float)*g - g_glide_g) * a;
+    g_glide_b += ((float)*b - g_glide_b) * a;
+    *r = clamp255((int)(g_glide_r + 0.5f));
+    *g = clamp255((int)(g_glide_g + 0.5f));
+    *b = clamp255((int)(g_glide_b + 0.5f));
+}
+
 /* ---------------- Static keep-alive ---------------- */
 
 /* Static colours are re-sent once a second: the MCU may have been power
@@ -923,7 +982,10 @@ static bool static_refresh_due(long long now_ns) {
 
 /* ---------------- Cache reset helpers ---------------- */
 
+static void follow_glide_reset(void);
+
 static void reset_color_caches(void) {
+    follow_glide_reset();
     last_unified_valid = 0;
     last_split_valid = 0;
 }
@@ -1095,7 +1157,7 @@ int main(int argc, char **argv) {
             last_unified_valid = 1;
         }
     } else {
-        (void)push_off();
+        leds_sleep();
     }
 
     int active_fps = (mode0 == MODE_EFFECT) ? 60 : g_fps;
@@ -1108,7 +1170,7 @@ int main(int argc, char **argv) {
 
         if (!screen_on) {
             if (last_screen_on) {
-                (void)push_off();
+                leds_sleep();
                 reset_color_caches();
                 eff.active_effect = 0;
                 last_mode = (run_mode_t)-1;
@@ -1127,6 +1189,7 @@ int main(int argc, char **argv) {
         }
 
         if (!last_screen_on && screen_on) {
+            leds_wake();
             reset_color_caches();
             eff.active_effect = 0;
             last_mode = (run_mode_t)-1;
@@ -1142,7 +1205,8 @@ int main(int argc, char **argv) {
             (split ? MODE_SPLIT : MODE_UNIFIED);
         bool follow_mode = (mode == MODE_UNIFIED) ? sel.effect_is_follow : false;
 
-        int want_fps = (mode == MODE_EFFECT) ? 60 : g_fps;
+        /* Effects and follow mode animate at 60 fps; static colours poll. */
+        int want_fps = (mode == MODE_EFFECT || (mode == MODE_UNIFIED && follow_mode)) ? 60 : g_fps;
         if (want_fps != active_fps) {
             active_fps = want_fps;
             frame_ns = (active_fps > 0) ? (1000000000L / active_fps) : 16666666L;
@@ -1201,10 +1265,13 @@ int main(int argc, char **argv) {
             }
         } else {
             int r = 0, g = 0, b = 0;
-            if (follow_mode)
+            if (follow_mode) {
                 (void)read_prop_hex_rgb(g_prop, &r, &g, &b, "#000000");
-            else
+                follow_glide(&r, &g, &b, now_ns);
+            } else {
+                follow_glide_reset();
                 read_unified_static_color(&r, &g, &b);
+            }
 
             uint8_t want_frame[NUM_LEDS * 3];
             int rc = r, gc = g, bc = b;
